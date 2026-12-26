@@ -1,0 +1,10 @@
+# Only what the build needs goes into the image
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!vite.config.js
+!index.html
+!public
+!src
+!nginx.conf

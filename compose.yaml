@@ -1,0 +1,14 @@
+services:
+  sbrick-web:
+    build: .
+    image: sbrick-web
+    ports:
+      - 127.0.0.1:8080:8080 # only this computer reaches it
+    read_only: true
+    tmpfs:
+      - /tmp # in memory, for nginx's own process number
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped

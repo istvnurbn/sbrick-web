@@ -1,0 +1,2059 @@
+<!doctype html>
+<!--
+  Runs the real app against fake bricks and checks the bytes it sends.
+  npm test       checks the finished build in an invisible Chrome
+  npm run dev    then open http://localhost:5173/test.html to watch it, or add ?parts=keys,taps for some of it
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Running…</title>
+<style>iframe { width: 900px; height: 900px; }</style>
+</head>
+<body>
+<ol id="results"></ol>
+<script type="module">
+const wait = ms => new Promise(done => setTimeout(done, ms));
+const options = new URLSearchParams(location.search);
+let failures = 0;
+
+function check(name, actual, expected) {
+  const ok = String(actual) === String(expected);
+  if (!ok) failures++;
+  const line = document.createElement('li');
+  line.textContent = ok ? `ok: ${name}` : `FAILED: ${name}. Expected ${expected}, got ${actual}`;
+  document.getElementById('results').append(line);
+}
+
+// ---- The fake brick ----
+
+const text = value => () => new TextEncoder().encode(value);
+class FakeBrick extends EventTarget {
+  name = 'SBrick'; id = [0x0D, 0x23, 0xFC, 0x19, 0x87, 0x63]; company = 0x0198;
+  timeout = 0; // the safety timeout, as if another app had switched it off
+  sent; packets; // the last packet, and all of them while a check is collecting
+  refused; drops; broken; // the number of a command the brick refuses, that of one at which it drops out, and whether connecting fails
+  hangUps = 0; writes = []; #busy = false; #answer; #allowed; #called;
+  fields = { firmware_revision_string: text('4.17'), hardware_revision_string: text('4.0'), model_number_string: text('00') };
+
+  constructor(more) { super(); Object.assign(this, more); this.#called = text(this.name)(); }
+  get called() { return new TextDecoder().decode(Uint8Array.from(this.#called)); }
+  allow(services) { this.#allowed = services; return this; }
+  async #radio(work) {
+    if (this.#busy) throw new Error('GATT operation already in progress.'); // Chrome refuses overlaps too
+    this.#busy = true;
+    await wait(5);
+    this.#busy = false;
+    if (!this.gatt.connected) throw new Error('GATT Server is disconnected.');
+    return work();
+  }
+  // Like the real one, it hangs up about 0.9 s after the last packet, unless that one let every port coast.
+  #watch() {
+    clearTimeout(this.watchdog);
+    if (this.timeout && `${this.sent}` !== '2,2,2,2') this.watchdog = setTimeout(() => { this.hangUps++; this.gatt.disconnect(); }, 900);
+  }
+  #command([command, value, ...more]) {
+    if (command === this.refused) throw new Error('Refused.');
+    if (command === this.drops) this.gatt.disconnect();
+    this.writes.push(command);
+    if (command === 0x0D) this.timeout = value;
+    if (command === 0x2A) this.#called = [value, ...more].slice(0, 14);
+    this.#answer = command === 0x0E ? [this.timeout] : command === 0x0A ? this.id : command === 0x2B ? this.#called
+      : command === 0x0F ? new Uint8Array(Uint16Array.of({ 8: 1211, 9: 1374 }[value] << 4 | value).buffer) : [];
+  }
+  gatt = {
+    connected: false,
+    connect: async () => {
+      this.gatt.connected = true;
+      return { getPrimaryService: async service => {
+        if (!this.#allowed.includes(service)) throw new Error(`No service ${service}.`);
+        return { getCharacteristic: async id => {
+          if (this.broken) throw new Error('Broken.');
+          if (id in this.fields) return { readValue: () => this.#radio(() => new DataView(this.fields[id]().buffer)) };
+          return {
+            '489a6ae0-c1ab-4c9c-bdb2-11d373c1b7fb': { writeValue: bytes => this.#radio(() => {
+              if (this.refused === 'packets') throw new Error('Test.');
+              this.sent = [...bytes];
+              this.packets?.push(`${this.sent}`);
+              this.#watch();
+            }) },
+            '02b8cbcc-0e25-4bda-8790-a15f53e6010f': {
+              writeValue: bytes => this.#radio(() => this.#command(bytes)),
+              readValue: () => this.#radio(() => new DataView(Uint8Array.from(this.#answer).buffer)),
+            },
+          }[id] ?? Promise.reject(new Error(`No characteristic ${id}.`));
+        } };
+      } };
+    },
+    disconnect: () => {
+      clearTimeout(this.watchdog);
+      if (!this.gatt.connected) return;
+      this.gatt.connected = false;
+      this.name = this.called; // Chrome only sees a new name once the brick advertises again
+      this.dispatchEvent(new Event('gattserverdisconnected'));
+    },
+  };
+}
+const light = () => new FakeBrick({ name: 'SBrick Light', fields: { ...new FakeBrick().fields, model_number_string: text('01') } });
+
+// ---- Opens the real app with the fakes in place, and without touching what is saved on this computer ----
+
+const folder = options.has('dist') ? 'dist/' : '';
+const source = (await (await fetch(`${folder}index.html`, { cache: 'no-store' })).text())
+  .replaceAll('./assets/', `${folder}assets/`).replace('./icon.svg', `${folder}icon.svg`);
+
+// What the browser remembers in most checks: the 9398, and a second brick that is wired the same way
+const twinId = [0x0D, 0x23, 0xFC, 0x19, 0xA1, 0xB2];
+const known = () => JSON.stringify({ format: 'sbrick-web', version: 1, bricks: ['0D23FC198763', '0D23FC19A1B2'].map(id => ({ id, model: 'sbrick', name: 'SBrick', ports: {
+  A: { type: 'motor', name: 'Drive' }, C: { type: 'light', name: 'Headlights' }, D: { type: 'servo', name: 'Steering', reverse: true },
+} })) });
+
+const NINE = 'drive/LEGO%20Technic%209398', DEMO = 'drive/Demo'; // the two examples
+let page, $, brick, near, fake, offered, blocked;
+async function open(more, screen = NINE) {
+  document.querySelector('iframe')?.remove();
+  brick = new FakeBrick();
+  near = [brick, new FakeBrick({ name: 'Headphones', company: 0x004C })]; // what is switched on nearby. The first that fits is picked.
+  fake = { gamepads: [], storage: { sbrickLog: 'a line from an earlier visit', sbrickWeb: known(), log: 'of another project', setup: 'of another project' }, bluetooth: true, ...more };
+  blocked = [];
+  const frame = document.body.appendChild(document.createElement('iframe'));
+  page = frame.contentWindow;
+  $ = id => page.document.getElementById(id);
+  page.document.open();
+  const define = (object, name, value) => Object.defineProperty(object, name, typeof value === 'function' ? { get: value } : { value });
+  const requestDevice = async ({ filters, optionalServices }) => {
+    const fits = ({ name, company }) => filters.some(({ namePrefix, manufacturerData }) => namePrefix
+      ? name.startsWith(namePrefix) : manufacturerData.some(({ companyIdentifier }) => companyIdentifier === company));
+    offered = near.filter(fits);
+    if (!offered.length) throw new Error('User cancelled the requestDevice() chooser.');
+    return offered[0].allow(optionalServices);
+  };
+  define(page.navigator, 'bluetooth', fake.bluetooth ? { requestDevice } : undefined);
+  define(page, 'localStorage', () => { if (fake.storage) return fake.storage; throw new Error('Blocked.'); });
+  define(page.navigator, 'keyboard', { getLayoutMap: async () => new Map([['KeyW', 'w'], ['KeyL', 'l']]) });
+  if (fake.userAgent) define(page.navigator, 'userAgent', fake.userAgent);
+  if (fake.insecure) define(page, 'isSecureContext', false);
+  page.navigator.getGamepads = () => fake.gamepads;
+  const captured = new Map(); // Chrome itself only does this for real fingers
+  page.Element.prototype.setPointerCapture = function (id) { captured.set(id, this); };
+  page.Element.prototype.hasPointerCapture = function (id) { return captured.get(id) === this; };
+  page.Element.prototype.releasePointerCapture = id => captured.delete(id);
+  page.addEventListener('securitypolicyviolation', event => blocked.push(`${event.violatedDirective} ${event.blockedURI}`));
+  page.addEventListener('error', event => blocked.push(event.message));
+  page.document.write(source);
+  page.document.close();
+  for (let i = 0; i < 100 && !$('stop'); i++) await wait(50);
+  await go(screen);
+}
+const connect = async () => {
+  $('connect').click();
+  await wait(100);
+  for (let i = 0; i < 40 && $('connect')?.disabled; i++) await wait(50);
+  await wait(150);
+};
+const go = async screen => {
+  page.location.hash = `#/${screen}`;
+  const name = screen.split('/')[0].replace('drive', 'driving');
+  for (let i = 0; i < 40 && !page.document.querySelector(`main.${name}`); i++) await wait(50);
+  if (name === 'settings') for (let i = 0; i < 40 && page.document.querySelectorAll('fieldset').length < 4 * page.document.querySelectorAll('.brick').length; i++) await wait(50);
+  await wait(100);
+};
+const key = (type, code, more, target = page) => target.dispatchEvent(new page.KeyboardEvent(type, { code, key: { Space: ' ' }[code] ?? code, bubbles: true, cancelable: true, composed: true, ...more }));
+const gamepad = (mapping, axes, pressed = {}) => ({
+  id: 'Test pad (Vendor: 0000)', mapping, axes,
+  buttons: Array.from({ length: 17 }, (_, i) => ({ value: pressed[i] ?? 0 })),
+});
+async function sends(name, expected) {
+  await wait(200);
+  check(name, brick.sent, expected);
+}
+const changes = async (name, act, expected, time = 250) => { // every packet since then that differs from the one before it
+  let last = `${brick.sent}`;
+  brick.packets = [];
+  act();
+  await wait(time);
+  check(name, brick.packets.filter(bytes => bytes !== last && (last = bytes)).join(' then '), expected);
+};
+const tapKey = code => { key('keydown', code); key('keyup', code); };
+const cell = label => [...page.document.querySelectorAll('.cell')].find(cell => cell.querySelector('.label > span').textContent === label);
+const button = label => cell(label).querySelector('button');
+function finger(element, type, x = 0, y = 0, more) { // x and y go from -1 to 1 across the element
+  const { left, top, width, height } = element.getBoundingClientRect();
+  element.dispatchEvent(new page.PointerEvent(type, { pointerId: 1, bubbles: true, composed: true, cancelable: true,
+    clientX: left + width / 2 * (1 + x), clientY: top + height / 2 * (1 - y), ...more }));
+}
+const tap = (label, more) => { finger(button(label), 'pointerdown', 0, 0, more); finger(button(label), 'pointerup', 0, 0, more); };
+const status = () => $('status')?.textContent;
+const bar = () => page.document.querySelector('m3e-app-bar').innerText;
+const question = () => page.document.querySelector('.question');
+const answer = async name => { question().querySelector(`.${name}`).click(); await wait(100); };
+const port = letter => page.document.querySelector(`fieldset[data-port="${letter}"]`);
+const nameField = letter => port(letter).querySelector('input');
+const typeName = (letter, name) => { nameField(letter).value = name; nameField(letter).dispatchEvent(new page.Event('change', { bubbles: true })); };
+const option = label => [...page.document.querySelectorAll('m3e-option-panel m3e-option')].find(option => option.textContent.trim() === label && option.checkVisibility());
+async function pick(control, label) { // opens a list and clicks one of its lines
+  control.focus();
+  control.click();
+  await wait(150);
+  for (const type of ['pointerdown', 'pointerup']) option(label).dispatchEvent(new page.PointerEvent(type, { bubbles: true, composed: true, cancelable: true }));
+  await wait(300);
+}
+function slide(where, type, percent, more) { // a finger on a slider, of a port in the tester or of a control with that label
+  const slider = (where.length === 1 ? port(where) : cell(where)).querySelector('m3e-slider'), thumb = slider.firstElementChild;
+  const { left, top, width, height } = slider.getBoundingClientRect(), share = (percent - slider.min) / (100 - slider.min);
+  const at = slider.orientation === 'vertical' ? { clientX: left + 5, clientY: top + height - thumb.clientHeight / 2 - (height - thumb.clientHeight) * share }
+    : { clientX: left + thumb.clientWidth / 2 + (width - thumb.clientWidth) * share, clientY: top + 5 };
+  slider.shadowRoot.querySelector('.base').dispatchEvent(new page.PointerEvent(type, { pointerId: 1, bubbles: true, composed: true, cancelable: true, ...at, ...more }));
+}
+const saysHere = text => page.document.querySelector('main').innerText.includes(text);
+const bring = async (content, name = 'test.json') => { // chooses that file
+  const files = new page.DataTransfer();
+  files.items.add(new page.File([typeof content === 'string' ? content : JSON.stringify(content)], name));
+  $('file').files = files.files;
+  $('file').dispatchEvent(new page.Event('change', { bubbles: true }));
+  await wait(150);
+};
+const file = more => ({ format: 'sbrick-web', version: 1, ...more });
+const typeAndSave = async (id, text) => { // with a quick tap on Save: the press takes the focus out of the field, and the release comes before the page is redrawn
+  $(id).value = text;
+  $(id).dispatchEvent(new page.Event('input', { bubbles: true }));
+  await wait(100);
+  $(id).dispatchEvent(new page.Event('change', { bubbles: true }));
+  $('save').click();
+  await wait(100);
+};
+
+// Bytes are ports A, C, B, D: drive, light, empty, steering. Every part starts with a newly opened page.
+const parts = {
+  async keys() {
+    await open();
+    await connect();
+    await sends('nothing pressed: brakes', [0, 0, 0, 0]);
+    check('the bar shows the profile, the brick, its battery and its temperature', bar().replace(/\s+/g, ' ').includes('LEGO Technic 9398 SBrick 8.0 V · 25 °C'), true);
+    check('and there is nothing to say as long as all is well', status(), '');
+    check('switches the brick\'s safety timeout back on', brick.timeout, 5);
+
+    key('keydown', 'ArrowUp');
+    await sends('up: full forward', [254, 0, 0, 0]);
+    key('keydown', 'KeyD');
+    await sends('up and D: forward and right', [254, 0, 0, 255]);
+    key('keydown', 'Space');
+    await sends('Space beats keys that are still held', [0, 0, 0, 0]);
+    key('keyup', 'KeyD');
+    await sends('still stopped with one key held', [0, 0, 0, 0]);
+    key('keyup', 'ArrowUp');
+    await wait(100);
+    key('keydown', 'ArrowDown');
+    await sends('a new key press changes nothing while Space is held', [0, 0, 0, 0]);
+    key('keyup', 'Space');
+    await sends('letting go of Space does not set it off', [0, 0, 0, 0]);
+    key('keyup', 'ArrowDown');
+    await wait(100);
+    key('keydown', 'ArrowDown');
+    await sends('drives again after letting go', [255, 0, 0, 0]);
+    page.dispatchEvent(new page.Event('blur'));
+    await sends('window loses focus with a key held: stops', [0, 0, 0, 0]);
+
+    for (const [when, letGo] of [
+      ['with Ctrl down', () => key('keyup', 'Space', { ctrlKey: true })],
+      ['in another window', () => page.dispatchEvent(new page.Event('blur'))],
+    ]) {
+      key('keydown', 'Space');
+      letGo();
+      await wait(100);
+      key('keydown', 'ArrowUp');
+      await sends(`Space let go ${when}: can drive again`, [254, 0, 0, 0]);
+      key('keyup', 'ArrowUp');
+    }
+
+    key('keydown', 'KeyL');
+    key('keyup', 'KeyL');
+    await sends('L: light on', [0, 254, 0, 0]);
+    tap('Light');
+    await sends('light button: light off', [0, 0, 0, 0]);
+    tap('Light');
+    await sends('light button: light on', [0, 254, 0, 0]);
+    $('stop').click();
+    await sends('Stop switches the light off, too', [0, 0, 0, 0]);
+    key('keydown', 'MetaLeft', { metaKey: true });
+    key('keydown', 'KeyW');
+    await wait(100);
+    key('keydown', 'MetaLeft', { metaKey: true });
+    await sends('Cmd lets go of every key, because a Mac does not report it', [0, 0, 0, 0]);
+    check('names a key as it is printed on the keyboard', saysHere('W ↑'), true);
+  },
+
+  async controller() {
+    const rest = async () => { fake.gamepads = [gamepad('standard', [0, 0, 0, 0])]; await wait(100); };
+    await open();
+    await connect();
+    fake.gamepads = [null, gamepad('standard', [-1, 0, 0, 0], { 7: 0.5 })];
+    await sends('half trigger and left stick', [128, 0, 0, 254]);
+    fake.gamepads = [];
+    await sends('a controller that drops out leaves nothing pressed', [0, 0, 0, 0]);
+    fake.gamepads = [gamepad('standard', [0.2, 0, 0, 0])];
+    await sends('stick drift is ignored', [0, 0, 0, 0]);
+    $('stop').click();
+    await wait(100);
+    key('keydown', 'ArrowUp');
+    await sends('and does not keep the model stopped', [254, 0, 0, 0]);
+    key('keyup', 'ArrowUp');
+    let switches = 0;
+    const watch = new page.MutationObserver(() => switches++);
+    watch.observe(button('Light'), { attributeFilter: ['aria-pressed'] });
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0], { 3: 1 })];
+    await sends('the light button on a controller works', [0, 254, 0, 0]);
+    check('and switches once, however long it is held', switches, 1);
+    watch.disconnect();
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0], { 1: 1 })];
+    await sends('its Stop button switches everything off', [0, 0, 0, 0]);
+    fake.gamepads = [gamepad('', [-1, -1, -1, -1], { 7: 1 })];
+    await sends('unknown gamepad layout is ignored', [0, 0, 0, 0]);
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0], { 7: 1 })];
+    await sends('drives with the trigger', [254, 0, 0, 0]);
+    // Another window: the brick stands still, whatever the controller does
+    page.dispatchEvent(new page.Event('blur'));
+    await sends('window loses focus with the trigger held: stops', [0, 0, 0, 0]);
+    check('and says why the controller does nothing', status(), 'The controller waits until you click this page.');
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0])];
+    await wait(100);
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0], { 7: 1, 3: 1 })];
+    await sends('a new press from another window does nothing either', [0, 0, 0, 0]);
+    page.dispatchEvent(new page.Event('focus'));
+    await sends('back in the window: not what is still held', [0, 0, 0, 0]);
+    check('and there is nothing left to say', status(), '');
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0], { 7: 1 })];
+    await sends('not even if a part of it is let go', [0, 0, 0, 0]);
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0])];
+    await wait(100);
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0], { 7: 1, 3: 1 })];
+    await sends('a fresh press drives', [254, 254, 0, 0]);
+    page.dispatchEvent(new page.Event('blur'));
+    await rest();
+    tapKey('KeyW');
+    await wait(100);
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0], { 7: 1, 3: 1 })];
+    await sends('a key shows as well that the user is back', [254, 254, 0, 0]);
+    fake.gamepads = [];
+    await sends('unplugging the controller is a full Stop, for the light as well', [0, 0, 0, 0]);
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0], { 7: 1 })];
+    await sends('plugged in again, it drives', [254, 0, 0, 0]);
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0])];
+    await wait(100);
+    brick.packets = [];
+    tapKey('KeyW');
+    tapKey('KeyW');
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0], { 1: 1 })];
+    await wait(250);
+    check('its Stop button cancels a tap that is still waiting', brick.packets.filter((bytes, i, all) => bytes === '254,0,0,0' && all[i - 1] !== bytes).length < 2, true);
+
+    await open({ storage: { sbrickWeb: JSON.stringify({ ...JSON.parse(known()), profiles: [{ name: 'Mine', bricks: [{ id: '0D23FC198763', model: 'sbrick', name: 'SBrick' }],
+      layouts: { desktop: { controls: [{ type: 'slider', h: 6, drives: 'Drive', keys: { up: ['KeyW'] } }] } } }] }) } }, 'drive/Mine');
+    await connect();
+    key('keydown', 'KeyW');
+    await sends('a profile with its own brick drives', [254, 0, 0, 0]);
+    page.navigator.getGamepads = () => { throw new Error('Test.'); };
+    await sends('if the page itself breaks, the model stops', [0, 0, 0, 0]);
+    check('and the page says so', $('app').textContent, 'Something went wrong, and the model has been stopped. Reload the page to go on.');
+    key('keyup', 'KeyW');
+    for (const screen of ['profiles', 'drive/Mine']) { page.location.hash = `#/${screen}`; await wait(100); }
+    key('keydown', 'KeyW');
+    await sends('nothing starts it again, not even going back and forth', [0, 0, 0, 0]);
+    blocked = blocked.filter(message => !message.includes('Test.')); // that one was on purpose
+  },
+
+  // Taps, and pauses between them, that are too short to fall on a packet. Each still gets one.
+  async taps() {
+    await open();
+    await connect();
+    await changes('the shortest tap of a key drives', () => tapKey('KeyS'), '255,0,0,0 then 0,0,0,0');
+    await changes('two keys tapped together count together', () => { tapKey('KeyW'); tapKey('KeyA'); }, '254,0,0,254 then 0,0,0,0');
+    await changes('two quick taps have a stop between them', () => { tapKey('KeyW'); tapKey('KeyW'); }, '254,0,0,0 then 0,0,0,0 then 254,0,0,0 then 0,0,0,0');
+    await changes('a tap right before Stop does nothing', () => { tapKey('KeyW'); tapKey('Space'); }, '');
+    key('keydown', 'KeyW');
+    await wait(100);
+    await changes('the shortest pause between two presses of a key stops', () => { key('keyup', 'KeyW'); key('keydown', 'KeyW'); }, '0,0,0,0 then 254,0,0,0');
+    await changes('a pause and another tap at once: both count', () => { key('keyup', 'KeyW'); tapKey('KeyW'); }, '0,0,0,0 then 254,0,0,0 then 0,0,0,0');
+    key('keydown', 'KeyW');
+    await wait(100);
+    await changes('Stop in that same instant still holds', () => { key('keyup', 'KeyW'); key('keydown', 'KeyW'); $('stop').click(); }, '0,0,0,0');
+    await changes('Stop right after a tap cancels the tap', () => { key('keyup', 'KeyW'); tapKey('KeyW'); $('stop').click(); }, '');
+    key('keydown', 'KeyW');
+    await wait(100);
+    await changes('also if the model was moving', () => { key('keyup', 'KeyW'); tapKey('KeyW'); $('stop').click(); }, '0,0,0,0');
+    await changes('ten taps in one instant do not lag behind: two are left, and then a stop', () => { for (let i = 0; i < 10; i++) tapKey('KeyW'); }, '254,0,0,0 then 0,0,0,0 then 254,0,0,0 then 0,0,0,0');
+
+    // What the browser keeps to itself: clicks of a second finger, and keys let go while a menu is open
+    key('keydown', 'KeyW');
+    await wait(100);
+    await changes('a second finger switches the light', () => tap('Light', { pointerId: 2, pointerType: 'touch' }), '254,254,0,0');
+    await changes('a second finger stops', () => finger($('stop'), 'pointerdown', 0, 0, { pointerId: 2, pointerType: 'touch' }), '0,0,0,0');
+    key('keyup', 'KeyW');
+    await wait(100);
+    for (const [pointerType, expected] of [['touch', '0,254,0,0'], ['mouse', '0,0,0,0']]) {
+      await changes(`${pointerType}: a press and its click switch the light only once`, () => {
+        tap('Light', { pointerType });
+        button('Light').click();
+      }, expected);
+    }
+    for (const type of ['contextmenu', 'dragstart']) {
+      const event = new page.Event(type, { bubbles: true, cancelable: true });
+      $('stop').dispatchEvent(event);
+      check(`no ${type} on the page`, event.defaultPrevented, true);
+    }
+  },
+
+  async screens() {
+    await open();
+    await connect();
+    key('keydown', 'ArrowUp');
+    tap('Light');
+    await sends('drives on the driving screen, light on', [254, 254, 0, 0]);
+    const ports = []; // how many are on the screen, again and again
+    const count = setInterval(() => ports.push(page.document.querySelectorAll('fieldset').length), 5);
+    await go('settings');
+    clearInterval(count);
+    check('Settings adds one port at a time, because the brick hangs up if the page is busy for long', [Math.max(...ports), Math.max(...ports.slice(1).map((n, i) => n - ports[i]))], '8,1');
+    await sends('leaving it stops the model and switches the light off', [0, 0, 0, 0]);
+    key('keyup', 'ArrowUp');
+    key('keydown', 'KeyW');
+    await sends('keys do not drive on another screen', [0, 0, 0, 0]);
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0], { 3: 1, 7: 1 })];
+    await sends('nor does a controller', [0, 0, 0, 0]);
+    await go(NINE);
+    await sends('coming back with buttons held does not set it off', [0, 0, 0, 0]);
+    fake.gamepads = [];
+    await wait(100);
+    key('keydown', 'KeyW', { repeat: true });
+    await sends('nor does a key held since then', [0, 0, 0, 0]);
+
+    // M3E's buttons listen for Space and Enter by themselves
+    let clicks = 0;
+    $('close').addEventListener('click', () => clicks++);
+    for (const code of ['Space', 'Enter']) { key('keydown', code, {}, $('close')); key('keyup', code, {}, $('close')); }
+    check('while driving, Space and Enter do not press the button that has the focus', clicks, 0);
+    brick.gatt.disconnect();
+    await wait(100);
+    key('keydown', 'Enter', {}, $('close'));
+    key('keyup', 'Enter', {}, $('close'));
+    await wait(100);
+    check('without a brick, Enter works the page', [clicks, page.location.hash], '1,#/profiles');
+
+    await go('settings');
+    await connect();
+    const saved = [];
+    page.HTMLAnchorElement.prototype.click = function () { saved.push(this.download); };
+    for (const code of ['Space', 'Enter']) { key('keydown', code, {}, $('saveLog')); key('keyup', code, {}, $('saveLog')); }
+    check('in Settings, Enter presses a button, and Space is still only Stop', saved.length, 1);
+  },
+
+  async connection() {
+    await open();
+    await connect();
+    check('offers an SBrick, and nothing that only has Bluetooth', offered.map(({ name }) => name), 'SBrick');
+    key('keydown', 'KeyW');
+    await go('settings');
+    check('Settings shows the versions', saysHere('Connected to SBrick. Firmware 4.17, hardware 4.0.'), true);
+    page.document.querySelector('.brick .disconnect').click();
+    await wait(100);
+    brick.sent = 'nothing';
+    await sends('disconnected: sends nothing', 'nothing');
+    check('says so', saysHere('Disconnected.'), true);
+    key('keyup', 'KeyW');
+    await go(NINE);
+    key('keydown', 'KeyW');
+    await connect();
+    await sends('connects again', [254, 0, 0, 0]);
+    key('keyup', 'KeyW');
+
+    brick.refused = 'packets';
+    await wait(100);
+    check('says that a command failed', status(), 'SBrick: Connected, but the last command failed: Test.');
+    brick.refused = undefined;
+    await wait(100);
+    check('until it works again', status(), '');
+
+    brick.gatt.disconnect();
+    brick.broken = true;
+    await wait(100);
+    await connect();
+    check('says why it could not connect, and hangs up', [status(), brick.gatt.connected], 'Not connected. Broken. SBrick: Disconnected.,false');
+    brick.broken = false;
+    brick.refused = 0x0E;
+    await connect();
+    key('keydown', 'KeyW');
+    await sends('drives even if the safety timeout cannot be checked', [254, 0, 0, 0]);
+    check('but says so', status(), 'SBrick: Its safety timeout could not be checked: Refused.');
+    key('keyup', 'KeyW');
+    brick.gatt.disconnect();
+    brick.refused = 0x0A;
+    await wait(100);
+    await connect();
+    check('without the ID it does not know the ports, so it does not connect and says why', [status(), brick.gatt.connected], 'Not connected. The brick\'s ID could not be read: Refused. SBrick: Disconnected.,false');
+    brick.refused = undefined;
+    const { id } = brick;
+    brick.id = [0];
+    await go('settings');
+    await connect();
+    check('nor does it save a brick under half an ID', [status(), page.document.querySelectorAll('.brick').length],
+      'Not connected. The brick\'s ID could not be read: it has 1 bytes instead of 6.,2');
+    brick.id = [];
+    await connect();
+    check('no ID at all, as while another window is connected: says what to do', status(), 'Not connected. The brick did not tell its ID. That happens while it is connected in another window. Disconnect it there, then connect again here.');
+    brick.id = id;
+    await connect();
+    await connect();
+    check('a brick that is connected already stays connected', [status(), brick.gatt.connected], 'SBrick is already connected.,true');
+    brick.gatt.disconnect();
+    brick.drops = 0x0E;
+    await wait(100);
+    await connect();
+    check('a brick that drops out just before it is ready: notices it', [saysHere('Disconnected.'), saysHere('Connected')], 'true,false');
+  },
+
+  async bricks() {
+    await open();
+    const twin = new FakeBrick({ name: 'Káposzta', id: twinId });
+    near = [light()];
+    await connect();
+    check('refuses an SBrick Light, and hangs up', [status(), near[0].gatt.connected], 'Not connected. This is an SBrick Light, and the app cannot drive one yet.,false');
+    check('without sending it anything', near[0].writes.length + (near[0].sent?.length ?? 0), 0);
+    near = [new FakeBrick({ fields: { ...brick.fields, hardware_revision_string: text('11.0') } })];
+    await connect();
+    await go('settings');
+    check('an SBrick Plus connects like any other', saysHere('hardware 11.0.'), true);
+
+    await open();
+    near = [twin];
+    await connect();
+    check('finds a brick that has another name', bar().includes('Káposzta 8.0 V'), true);
+    near = [brick];
+    await go('settings');
+    await connect();
+    check('one card per brick, each with its own ID', [...page.document.querySelectorAll('.brick')].map(card => card.innerText.match(/[0-9A-F]{12}/)?.[0]), '0D23FC198763,0D23FC19A1B2');
+    await go(NINE);
+    check('two bricks with the same port names: asks before it links them', question().innerText.replace(/\s+/g, ' '),
+      'SBrick is connected, but this profile is for Káposzta. Use it, too? Both bricks have ports called Drive, Headlights, and Steering. If you add it, those move together. Add it Leave it out');
+    key('keydown', 'KeyW');
+    await sends('until then, only the first one drives', [0, 0, 0, 0]);
+    check('the first one', twin.sent, '254,0,0,0');
+    key('keyup', 'KeyW');
+    await answer('add');
+    twin.packets = [];
+    await changes('one tap moves both bricks', () => tapKey('KeyW'), '254,0,0,0 then 0,0,0,0');
+    check('the second one, too', twin.packets.filter((bytes, i, all) => bytes !== all[i - 1]).join(' then ').replace(/^0,0,0,0 then /, ''), '254,0,0,0 then 0,0,0,0');
+    key('keydown', 'KeyW');
+    await wait(100);
+    $('stop').click();
+    await sends('Stop stops both', [0, 0, 0, 0]);
+    check('the second one, too', twin.sent, '0,0,0,0');
+    key('keyup', 'KeyW');
+    twin.gatt.disconnect();
+    await wait(100);
+    key('keydown', 'KeyW');
+    await sends('one drops out: the other drives on', [254, 0, 0, 0]);
+    key('keyup', 'KeyW');
+    await wait(1200);
+    check('a brick that is standing still never hangs up', brick.hangUps + twin.hangUps, 0);
+    check('writes nothing into a brick but the timeout', [...brick.writes, ...twin.writes].filter(command => ![0x0A, 0x0E, 0x0F, 0x2B].includes(command)), '13,13');
+
+    near = [new FakeBrick({ company: 0 })];
+    await go('settings');
+    await connect();
+    check('a brick that does not say who made it stays out of the list', status(), 'Not connected. User cancelled the requestDevice() chooser.');
+    $('byName').click();
+    await wait(200);
+    check('but can be found by its name', near[0].gatt.connected, true);
+  },
+
+  async log() {
+    const hide = hidden => { Object.defineProperty(page.document, 'hidden', { value: hidden, configurable: true }); page.document.dispatchEvent(new page.Event('visibilitychange')); };
+    await open();
+    await connect();
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0])];
+    key('keydown', 'ArrowUp');
+    await wait(200);
+    fake.gamepads = [gamepad('', [-1, -1, -1, -1], { 7: 1 })];
+    tap('Light');
+    finger(cell('Drive').querySelector('.pad'), 'pointerdown');
+    finger(cell('Drive').querySelector('.pad'), 'pointerup');
+    $('stop').click();
+    page.dispatchEvent(new page.Event('blur'));
+    await go('settings');
+    page.document.querySelector('.brick .disconnect').click();
+    await wait(100);
+    await connect();
+    await go(NINE);
+    check('log is stored while driving', page.localStorage.sbrickLog.includes('keydown ArrowUp'), true);
+    page.localStorage.sbrickLog += '\na line from another tab';
+    tap('Light');
+    await wait(100);
+    hide(true);
+    await sends('hidden tab: everything off', [2, 2, 2, 2]);
+    hide(false);
+    await sends('and back: nothing starts by itself, the light included', [0, 0, 0, 0]);
+
+    await go('settings');
+    let link, file;
+    page.HTMLAnchorElement.prototype.click = function () { link = this; file = fetch(this.href); }; // catches the log instead of downloading it
+    $('saveLog').click();
+    const lines = (await (await file).text()).split('\n');
+    check('Save log leaves no copy of the log in memory', await fetch(link.href).then(() => 'one left', () => 'none'), 'none');
+    check('log keeps earlier visits', lines[0], 'a line from an earlier visit');
+    for (const text of [
+      'page opened', 'status (SBrick 8763): Connected to SBrick. Firmware 4.17, hardware 4.0.', 'battery reads 1211, temperature reads 1374',
+      'port A: motor "Drive"; port B: unused; port C: light "Headlights"; port D: servo "Steering", reversed (SBrick 8763)', 'the brick\'s safety timeout was 0 s', 'brick ID 0D23FC198763', 'keydown ArrowUp', 'sent 254,0,0,0', 'stop', 'window lost focus', 'Light: on', 'Drive pressed', 'Drive let go',
+      'controller: Test pad', 'unknown controller: axes -1,-1,-1,-1; pressed 7', 'Disconnect pressed', 'status (SBrick 8763): Disconnected.', 'tab hidden',
+    ]) check(`log has "${text}"`, lines.some(line => line.includes(`  ${text}`) || line.includes(`check: ${text}`)), true);
+    const steps = lines.map(line => line.split('  ')[1]).filter(step => /^(sent|Connect) /.test(step)); // each connection starts afresh
+    check('log skips repeated packets', steps.some((step, i) => step.startsWith('sent') && step === steps[i - 1]), false);
+    check('log is kept for the next visit', page.localStorage.sbrickLog.includes('tab hidden'), true);
+    const count = text => page.localStorage.sbrickLog.split(text).length - 1;
+    check('with the lines another tab has stored, and its own only once', [count('a line from another tab'), count('  page opened')], '1,1');
+    check('leaves what other projects have saved alone', [fake.storage.log, fake.storage.setup], 'of another project,of another project');
+
+    const late = () => fake.storage.sbrickLog.match(/\d+ over 200 ms/g), before = late().length;
+    for (const start = performance.now(); performance.now() - start < 250;); // keeps the page busy, so that a packet is late
+    for (let i = 0; i < 60 && late().length === before; i++) await wait(100);
+    check('log counts the packets that were late', parseInt(late().at(-1)) > 0, true);
+
+    // A log that gets long
+    let stored = Array(20000).fill('an old line').join('\n'), room = Infinity;
+    Object.defineProperty(fake.storage, 'sbrickLog', { get: () => stored, set: text => { if (text.length > room) throw new Error('Full.'); stored = text; } });
+    await go('profiles');
+    $('new').click();
+    await wait(300);
+    await go('profiles');
+    page.document.querySelector('.own .delete').click();
+    await wait(100);
+    await answer('yes');
+    hide(true);
+    check('the log keeps its last 20,000 lines', stored.split('\n').length, 20000);
+    check('a deleted profile can still be found in it', stored.includes('deleted the profile "New profile". It was: {"name"'), true);
+    room = 100000;
+    hide(true);
+    check('or fewer, if the browser has no room for them: the newest ones', [stored.split('\n').length, stored.includes('deleted the profile')], '5000,true');
+  },
+
+  async ports() {
+    await open({ storage: {} });
+    await connect();
+    key('keydown', 'KeyW');
+    await sends('a brick that is new here has no port set, so nothing moves', [0, 0, 0, 0]);
+    key('keyup', 'KeyW');
+    check('and the driving screen asks for the first one', $('missing')?.textContent.includes('No port is called Drive yet. Which one is it?'), true);
+
+    await go('settings');
+    await pick(port('A').querySelector('m3e-select'), 'Motor');
+    typeName('A', ' drive ');
+    check('a name is the same in small letters', nameField('A').value, 'Drive');
+    await pick(port('C').querySelector('m3e-select'), 'Light');
+    typeName('C', 'Headlights');
+    await pick(port('D').querySelector('m3e-select'), 'Servo');
+    await pick(nameField('D'), 'Steering');
+    port('D').querySelector('m3e-switch').click();
+    await wait(100);
+    const setup = letter => JSON.stringify(JSON.parse(fake.storage.sbrickWeb).bricks[0].ports[letter]);
+    check('type, name and Reverse are saved at once', ['A', 'B', 'C', 'D'].map(setup).join(), [
+      { type: 'motor', name: 'Drive', reverse: false }, { type: 'unused', name: '', reverse: false },
+      { type: 'light', name: 'Headlights', reverse: false }, { type: 'servo', name: 'Steering', reverse: true },
+    ].map(port => JSON.stringify(port)).join());
+    await go(NINE);
+    check('nothing is missing any more', $('missing'), null);
+    key('keydown', 'KeyW');
+    key('keydown', 'KeyD');
+    await sends('the keys move the ports with those names', [254, 0, 0, 255]);
+    key('keyup', 'KeyW');
+    key('keyup', 'KeyD');
+
+    await go('settings');
+    port('D').querySelector('m3e-switch').click();
+    await pick(port('B').querySelector('m3e-select'), 'Motor');
+    typeName('B', 'Drive');
+    await wait(100);
+    check('a name that is taken: asks', question().querySelector('p').textContent, 'Drive is already the name of port A. Link them, so that they always move together?');
+    check('and saves nothing until there is an answer', setup('B'), '{"type":"motor","name":"","reverse":false}');
+    question().querySelector('.other').click();
+    await wait(100);
+    check('another name: back to the field, and the question is gone', [page.document.activeElement.id === nameField('B').id, nameField('B').value, question()], 'true,,');
+    typeName('B', 'Drive');
+    await wait(100);
+    question().querySelector('.link').click();
+    await wait(100);
+    check('link them: says so on the card', [question(), port('A').innerText.includes('Moves together with port B')], ',true');
+    port('B').querySelector('m3e-switch').click();
+    await go(NINE);
+    key('keydown', 'KeyW');
+    key('keydown', 'KeyD');
+    await sends('linked ports move together, each with its own Reverse', [254, 0, 255, 254]);
+    key('keyup', 'KeyW');
+    key('keyup', 'KeyD');
+    await go('settings');
+    await pick(port('B').querySelector('m3e-select'), 'Not used');
+    await pick(port('B').querySelector('m3e-select'), 'Motor');
+    check('a port that comes back into use does not link by itself', [question() !== null, JSON.parse(setup('B')).type], 'true,unused');
+    question().querySelector('.other').click();
+    await wait(100);
+    check('another name keeps the type', setup('B'), '{"type":"motor","name":"","reverse":true}');
+    typeName('B', 'constructor');
+    await go(NINE);
+    await sends('a name that means something to JavaScript is only a name', [0, 0, 0, 0]);
+
+    // Space and Enter on a page with text fields
+    await go('settings');
+    const space = new page.KeyboardEvent('keydown', { code: 'Space', key: ' ', bubbles: true, cancelable: true });
+    nameField('A').dispatchEvent(space);
+    check('Space types a space in a name', space.defaultPrevented, false);
+    const select = port('A').querySelector('m3e-select');
+    key('keydown', 'Space', {}, select);
+    key('keyup', 'Space', {}, select);
+    await wait(100);
+    check('and is Stop on a list', option('Servo'), undefined);
+    key('keydown', 'Enter', {}, select);
+    await wait(200);
+    check('which Enter opens', option('Servo') !== undefined, true);
+
+    const { storage } = fake;
+    await open({ storage });
+    await go('settings');
+    check('the next visit knows the brick before it is connected', page.document.querySelector('.brick').innerText.startsWith('SBrick\n\nNot connected.\n\nBrick ID\n0D23FC198763'), true);
+    check('with its ports', ['A', 'B', 'C', 'D'].map(letter => port(letter).querySelector('m3e-select').value + ' ' + nameField(letter).value), 'motor Drive,motor constructor,light Headlights,servo Steering');
+    await go(NINE);
+    await connect();
+    key('keydown', 'KeyW');
+    await sends('and drives with them once it is', [254, 0, 0, 0]);
+    key('keyup', 'KeyW');
+
+    await open({ storage: { sbrickWeb: '{ broken' } });
+    await connect();
+    await go('settings');
+    check('a setup that cannot be read does not stop the page', page.document.querySelectorAll('.brick').length, 1);
+    let file;
+    page.HTMLAnchorElement.prototype.click = function () { file = fetch(this.href); };
+    $('saveLog').click();
+    check('and stays in the log', (await (await file).text()).includes('It was: { broken'), true);
+  },
+
+  async tester() {
+    await open();
+    await go('settings');
+    await connect();
+    const value = letter => port(letter).querySelector('output').textContent;
+    slide('A', 'pointerdown', 50);
+    await sends('a slider drives its port', [128, 0, 0, 0]);
+    check('and shows the power', value('A'), '50 %');
+    slide('A', 'pointermove', -100);
+    await sends('the other way', [255, 0, 0, 0]);
+    slide('A', 'pointerup', -100);
+    await sends('letting go stops', [0, 0, 0, 0]);
+    check('and the slider goes back to the middle', [value('A'), port('A').querySelector('m3e-slider-thumb').value], '0 %,0');
+    slide('D', 'pointerdown', 100);
+    await sends('a reversed port turns the other way', [0, 0, 0, 255]);
+    slide('D', 'pointerup', 100);
+    slide('C', 'pointerdown', 25);
+    await sends('a light goes from 0 to 100', [0, 64, 0, 0]);
+    slide('C', 'pointerup', 25);
+    check('a port that is not used has no test', port('B').querySelector('m3e-slider').disabled, true);
+    await changes('the shortest tap on a slider moves the port', () => { slide('A', 'pointerdown', 50); slide('A', 'pointerup', 50); }, '128,0,0,0 then 0,0,0,0');
+
+    await changes('a slider that moves on skips what it has passed already, and does not lag behind', () => {
+      slide('A', 'pointerdown', 20);
+      for (const percent of [40, 60, 80, 100]) slide('A', 'pointermove', percent);
+    }, '254,0,0,0');
+    slide('A', 'pointerup', 100);
+
+    slide('A', 'pointerdown', 50, { pointerId: 1 });
+    slide('D', 'pointerdown', 50, { pointerId: 2 });
+    await sends('two fingers move two sliders', [128, 0, 0, 129]);
+    slide('A', 'pointercancel', 50, { pointerId: 1 });
+    await sends('a finger that the system takes away stops its own', [0, 0, 0, 129]);
+    slide('D', 'pointerup', 50, { pointerId: 2 });
+    slide('A', 'pointerdown', 50);
+    await wait(100);
+    slide('A', 'pointerup', 50, { button: 2 });
+    await sends('letting go of the left button first and the right one last stops, too', [0, 0, 0, 0]);
+
+    slide('A', 'pointerdown', 50, { pointerId: 1 });
+    await wait(100);
+    $('stop').click();
+    await wait(100);
+    check('after Stop, the slider is off', port('A').querySelector('m3e-slider').disabled, true);
+    slide('A', 'pointermove', 80, { pointerId: 1 });
+    await sends('and a finger that is still on it moves nothing', [0, 0, 0, 0]);
+    slide('D', 'pointerdown', 50, { pointerId: 2 });
+    await sends('nor does a second one', [0, 0, 0, 0]);
+    slide('A', 'pointerup', 80, { pointerId: 1 });
+    slide('D', 'pointerup', 50, { pointerId: 2 });
+    await wait(100);
+    slide('A', 'pointerdown', 50);
+    await sends('until all are lifted', [128, 0, 0, 0]);
+    slide('A', 'pointermove', 60);
+    await wait(100);
+    page.dispatchEvent(new page.Event('blur'));
+    slide('A', 'pointermove', 70);
+    await sends('window loses focus: only a fresh press counts', [0, 0, 0, 0]);
+    slide('A', 'pointerup', 70);
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0], { 7: 1 })];
+    key('keydown', 'KeyW');
+    await sends('neither a key nor a controller drives here', [0, 0, 0, 0]);
+    key('keyup', 'KeyW');
+    fake.gamepads = [];
+    await wait(100);
+    slide('A', 'pointerdown', 50);
+    await wait(100);
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0], { 1: 1 })];
+    await sends('but the controller\'s Stop button stops', [0, 0, 0, 0]);
+    fake.gamepads = [];
+    slide('A', 'pointerup', 50);
+    await wait(100);
+    slide('A', 'pointerdown', 50);
+    await wait(100);
+    await go(NINE);
+    await sends('leaving the screen stops', [0, 0, 0, 0]);
+    await go('settings');
+    await sends('and nothing is left over on the way back', [0, 0, 0, 0]);
+    slide('A', 'pointerup', 50);
+
+    const thumb = () => port('A').querySelector('m3e-slider-thumb');
+    await wait(100);
+    key('keydown', 'PageUp', {}, thumb());
+    await sends('keys move a slider, too', [26, 0, 0, 0]);
+    key('keyup', 'PageUp', {}, thumb());
+    await sends('and it goes back', [0, 0, 0, 0]);
+    key('keydown', 'End', {}, thumb());
+    await wait(100);
+    thumb().dispatchEvent(new page.FocusEvent('focusout', { bubbles: true, composed: true }));
+    await sends('the focus moves on while the key is held: stops', [0, 0, 0, 0]);
+    key('keyup', 'End');
+    key('keydown', 'End', {}, thumb());
+    await wait(100);
+    key('keydown', 'Space', {}, thumb());
+    key('keyup', 'Space', {}, thumb());
+    key('keydown', 'End', { repeat: true }, thumb());
+    await sends('Space stops, and the key that is still held moves nothing', [0, 0, 0, 0]);
+    key('keyup', 'End', {}, thumb());
+    await wait(100);
+    key('keydown', 'End', {}, thumb());
+    await wait(100);
+    key('keydown', 'MetaLeft', { metaKey: true }, thumb());
+    await sends('Cmd lets go here as well', [0, 0, 0, 0]);
+
+    slide('A', 'pointerdown', 50);
+    await wait(100);
+    brick.gatt.disconnect();
+    await wait(100);
+    check('without a connection, the sliders are off', [port('A').querySelector('m3e-slider').disabled, value('A')], 'true,0 %');
+    await connect();
+    await sends('connecting again with the finger still there moves nothing', [0, 0, 0, 0]);
+    slide('A', 'pointerup', 50);
+  },
+
+  // The joystick pad of the 9398
+  async pad() {
+    await open();
+    await connect();
+    const pad = cell('Drive').querySelector('.pad');
+    finger(pad, 'pointerdown', 0, 1);
+    await sends('drag to the top of the pad: full forward', [254, 0, 0, 0]);
+    finger(pad, 'pointermove', 0.6, -0.6);
+    await sends('further back and to the right: three quarters', [191, 0, 0, 191]);
+    check('the knob goes along', pad.querySelector('.knob').style.cssText, 'left: 80%; top: 80%;');
+    finger(pad, 'pointermove', 1, 1);
+    await sends('a corner is full power both ways', [254, 0, 0, 255]);
+    finger(pad, 'pointermove', 0.05, 0.05);
+    await sends('near the middle, nothing moves', [0, 0, 0, 0]);
+    finger(pad, 'pointermove', 0, 1);
+    await wait(100);
+    finger(pad, 'pointerup', 0, 1);
+    await sends('let go of the pad: stops', [0, 0, 0, 0]);
+    finger(pad, 'pointermove', 0, 1);
+    await sends('a mouse that only passes over it moves nothing', [0, 0, 0, 0]);
+    const down = () => finger(pad, 'pointerdown', 0, 1), up = () => finger(pad, 'pointerup', 0, 1);
+    await changes('the shortest tap of the pad drives', () => { down(); up(); }, '254,0,0,0 then 0,0,0,0');
+    await changes('and not with the right mouse button', () => { finger(pad, 'pointerdown', 0, 1, { button: 2 }); up(); }, '');
+    down();
+    await wait(100);
+    await changes('a touchpad presses again as it lets go: the model still stops in between', () => { up(); down(); }, '0,0,0,0 then 254,0,0,0');
+    finger(pad, 'pointerdown', 0, 1, { pointerId: 2 });
+    await wait(100);
+    await changes('one of two fingers leaves the pad: the other one drives on', () => { up(); finger(pad, 'pointermove', 0, -1, { pointerId: 2 }); }, '0,0,0,0 then 255,0,0,0');
+    await changes('Stop holds while the pad is held', () => tapKey('Space'), '0,0,0,0');
+    finger(pad, 'pointermove', 0, 1, { pointerId: 2 });
+    await sends('even if the finger moves on', [0, 0, 0, 0]);
+    check('and the knob is in the middle', pad.querySelector('.knob').style.cssText, 'left: 50%; top: 50%;');
+    finger(pad, 'pointerup', 0, 1, { pointerId: 2 });
+    key('keydown', 'KeyW');
+    await sends('until it is lifted', [254, 0, 0, 0]);
+    finger(pad, 'pointerdown', -1, 0);
+    await sends('a key and a finger add up', [254, 0, 0, 254]);
+    key('keyup', 'KeyW');
+    finger(pad, 'pointercancel');
+    await sends('a finger that the system takes away stops', [0, 0, 0, 0]);
+    down();
+    await wait(100);
+    page.dispatchEvent(new page.Event('blur'));
+    finger(pad, 'pointermove', 0, 0.8);
+    await sends('window loses focus: only a fresh press counts', [0, 0, 0, 0]);
+    up();
+
+    const tracks = control => ({ sbrickWeb: JSON.stringify({ bricks: [{ id: '0D23FC198763', ports: { A: { type: 'motor', name: 'L' }, B: { type: 'motor', name: 'R' } } }],
+      profiles: [{ name: 'Tank', layouts: { desktop: { controls: [{ type: 'joystick', label: 'Tracks', w: 6, h: 6, leftTrack: 'L', rightTrack: 'R', upDown: 'L', keys: { up: ['KeyW'], right: ['KeyD'] }, ...control }] } } }] }) });
+    await open({ storage: tracks({ tracks: true }) }, 'drive/Tank');
+    await connect();
+    key('keydown', 'KeyD');
+    await sends('tracks: right turns on the spot', [254, 0, 255, 0]);
+    key('keydown', 'KeyW');
+    await sends('tracks: forward and right stops the right track', [254, 0, 0, 0]);
+    key('keyup', 'KeyD');
+    await sends('tracks: forward moves both', [254, 0, 254, 0]);
+    key('keyup', 'KeyW');
+  },
+
+  // The sliders and buttons of the demo. Drive and Crawl have the same port name, and so have Light and Dimmer.
+  async sliders() {
+    await open({}, DEMO);
+    await connect();
+    const thumb = label => cell(label).querySelector('m3e-slider-thumb').value;
+    slide('Drive', 'pointerdown', 50);
+    await sends('an upright slider drives', [128, 0, 0, 0]);
+    slide('Drive', 'pointermove', -100);
+    await sends('down is backwards', [255, 0, 0, 0]);
+    slide('Steering', 'pointerdown', 100, { pointerId: 2 });
+    await sends('two fingers move two sliders', [255, 0, 0, 255]);
+    slide('Drive', 'pointerup', -100);
+    await sends('one lets go: it goes back to zero, the other one stays', [0, 0, 0, 255]);
+    check('on the screen as well', thumb('Drive'), 0);
+    slide('Steering', 'pointercancel', 100, { pointerId: 2 });
+    await sends('a finger that the system takes away stops', [0, 0, 0, 0]);
+    await changes('the shortest tap on a slider moves', () => { slide('Drive', 'pointerdown', 50); slide('Drive', 'pointerup', 50); }, '128,0,0,0 then 0,0,0,0');
+    key('keydown', 'KeyS');
+    await sends('a key moves the slider', [255, 0, 0, 0]);
+    check('and the screen shows it', thumb('Drive'), -100);
+    key('keyup', 'KeyS');
+
+    slide('Drive', 'pointerdown', 50);
+    await wait(100);
+    key('keydown', 'Space');
+    key('keyup', 'Space');
+    await wait(100);
+    check('after Stop, a slider that is still held is off', cell('Drive').querySelector('m3e-slider').disabled, true);
+    slide('Drive', 'pointermove', 80);
+    await sends('and moves nothing', [0, 0, 0, 0]);
+    slide('Drive', 'pointerup', 80);
+    await wait(100);
+    slide('Drive', 'pointerdown', 50);
+    await sends('until the finger is lifted', [128, 0, 0, 0]);
+    page.dispatchEvent(new page.Event('blur'));
+    slide('Drive', 'pointermove', 80);
+    await sends('window loses focus: only a fresh press counts', [0, 0, 0, 0]);
+    slide('Drive', 'pointerup', 80);
+    for (const code of ['ArrowUp', 'PageUp', 'End']) { key('keydown', code, {}, cell('Drive').querySelector('m3e-slider-thumb')); key('keyup', code); }
+    await sends('the arrow keys do not move the slider that has the focus', [0, 0, 0, 0]);
+
+    // A slider that stays
+    check('a light goes from 0 to 100', [cell('Dimmer').querySelector('m3e-slider').min, thumb('Dimmer')], '0,0');
+    slide('Dimmer', 'pointerdown', 50);
+    slide('Dimmer', 'pointerup', 50);
+    await sends('a slider that stays goes on without the finger', [0, 128, 0, 0]);
+    await changes('a tap of its key is one step', () => tapKey('KeyE'), '0,152,0,0');
+    key('keydown', 'KeyQ');
+    await wait(1600);
+    await sends('holding the key goes on, down to zero and no further', [0, 0, 0, 0]);
+    key('keyup', 'KeyQ');
+    await changes('and up again from there', () => tapKey('KeyE'), '0,26,0,0');
+    $('stop').click();
+    await sends('Stop sets it to zero', [0, 0, 0, 0]);
+    check('on the screen as well', thumb('Dimmer'), 0);
+    tapKey('KeyE');
+    tap('Crawl');
+    await sends('it can be moved again', [0, 26, 0, 0]);
+    page.dispatchEvent(new page.Event('blur'));
+    await sends('window loses focus: a slider that stays goes to zero as well', [0, 0, 0, 0]);
+    check('on the screen as well', thumb('Dimmer'), 0);
+    tap('Light');
+    await wait(100);
+    page.dispatchEvent(new page.Event('blur'));
+    await sends('and what is switched on goes off', [0, 0, 0, 0]);
+    check('its button as well', button('Light').getAttribute('aria-pressed'), 'false');
+
+    // Controls with the same port name: the one moved last counts
+    tap('Light');
+    await sends('the light is on', [0, 254, 0, 0]);
+    slide('Dimmer', 'pointerdown', 25);
+    slide('Dimmer', 'pointerup', 25);
+    await sends('the dimmer takes over', [0, 64, 0, 0]);
+    check('and the light button is off', button('Light').getAttribute('aria-pressed'), 'false');
+    tap('Light');
+    await sends('the button takes over again', [0, 254, 0, 0]);
+    check('and the dimmer is at zero', thumb('Dimmer'), 0);
+    tap('Light');
+    await sends('and off is off', [0, 0, 0, 0]);
+    key('keydown', 'KeyW');
+    await wait(100);
+    key('keydown', 'KeyC');
+    await sends('a button that sends a set power while it is held', [76, 0, 0, 0]);
+    key('keyup', 'KeyW');
+    await sends('letting go of the one it took over from changes nothing', [76, 0, 0, 0]);
+    key('keyup', 'KeyC');
+    await sends('letting go of the one moved last gives zero', [0, 0, 0, 0]);
+    finger(button('Crawl'), 'pointerdown');
+    await sends('a finger holds a button, too', [76, 0, 0, 0]);
+    finger(page.document.body, 'pointerup');
+    await sends('also if it is lifted elsewhere', [0, 0, 0, 0]);
+    fake.gamepads = [gamepad('standard', [0, 0, 1, 1], { 4: 1 })];
+    await sends('a controller moves nothing that it is not assigned to', [0, 0, 0, 0]);
+
+    await open({ storage: { sbrickWeb: JSON.stringify({ bricks: JSON.parse(known()).bricks, profiles: [{ name: 'Slow', layouts: { desktop: { controls: [
+      { type: 'slider', label: 'Slow', h: 6, drives: 'Drive', top: 60, keys: { up: ['KeyW'] } },
+      { type: 'button', label: 'Back', x: 4, drives: 'Drive', power: -50, keys: { press: ['KeyB'] } }] } } }] }) } }, 'drive/Slow');
+    await connect();
+    key('keydown', 'KeyW');
+    await sends('a top power of 60 %', [152, 0, 0, 0]);
+    key('keyup', 'KeyW');
+    key('keydown', 'KeyB');
+    await sends('a power below zero is backwards', [129, 0, 0, 0]);
+    key('keyup', 'KeyB');
+  },
+
+  async sequences() {
+    await open({}, DEMO);
+    await connect();
+    const on = label => button(label).getAttribute('aria-pressed') === 'true';
+    brick.packets = [];
+    const seen = [[`${brick.sent}`, performance.now()]]; // from before the tap, because the light can be on before the first look
+    const watch = setInterval(() => { if (seen.at(-1)[0] !== `${brick.sent}`) seen.push([`${brick.sent}`, performance.now()]); }, 10);
+    tapKey('KeyB');
+    await wait(2700);
+    clearInterval(watch);
+    check('a blinking light goes on and off, again and again', seen.map(([bytes]) => bytes).join(' then '), Array.from({ length: 7 }, (_, i) => i % 2 ? '0,254,0,0' : '0,0,0,0').join(' then '));
+    const times = seen.slice(2).map(([, at], i) => at - seen[i + 1][1]);
+    check('each step takes its half second', times.every(time => time > 350 && time < 650) || times, true);
+    check('its button shows that it runs', on('Blink'), true);
+    await changes('until Stop', () => { tapKey('Space'); }, `${brick.sent}` === '0,0,0,0' ? '' : '0,0,0,0', 1200);
+    check('and its button is off', on('Blink'), false);
+    tap('Blink');
+    await sends('a finger starts it, too, and it goes on without the finger', [0, 254, 0, 0]);
+    await changes('a second press stops it', () => tap('Blink'), '0,0,0,0', 1200);
+    fake.gamepads = [gamepad('standard', [0, 0, 0, 0], { 2: 1 })];
+    await sends('so does the controller', [0, 254, 0, 0]);
+    fake.gamepads = [];
+    await changes('unplugging it is a full Stop', () => {}, '0,0,0,0', 1200);
+
+    const step = (set, seconds = 0.4) => ({ set, seconds });
+    await open({ storage: { sbrickWeb: JSON.stringify({ bricks: JSON.parse(known()).bricks, profiles: [{ name: 'Show', layouts: { desktop: { controls: [
+      { type: 'sequence', label: 'Run', steps: [step({ Drive: 100 }), step({ Steering: -50, Headlights: 100 })], keys: { press: ['KeyR'] } },
+      { type: 'sequence', label: 'Blink', x: 2, repeat: true, steps: [step({ Headlights: 50 }), step({})], keys: { press: ['KeyB'] } },
+      { type: 'sequence', label: 'Empty', x: 4, repeat: true, steps: [], keys: { press: ['KeyO'] } },
+      { type: 'sequence', label: 'Flash', x: 6, steps: Array.from({ length: 4 }, (_, i) => step({ Headlights: i % 2 ? 0 : 100 }, 0.2)), keys: { press: ['KeyF'] } },
+      { type: 'button', label: 'Light', x: 8, drives: 'Headlights', mode: 'switch', keys: { press: ['KeyL'] } },
+      { type: 'slider', label: 'Go', x: 10, h: 6, drives: 'Drive', keys: { up: ['KeyW'] } }] } } }] }) } }, 'drive/Show');
+    await connect();
+    await changes('one step after the other. What a step does not name is at zero, and so is everything at the end', () => tapKey('KeyR'),
+      '254,0,0,0 then 0,254,0,128 then 0,0,0,0', 1300); // port D is reversed
+    check('then its button is off', on('Run'), false);
+    await changes('short steps all arrive', () => tapKey('KeyF'), '0,254,0,0 then 0,0,0,0 then 0,254,0,0 then 0,0,0,0', 1100);
+    await changes('moving a control with the same name stops all of it, also if its own step is still to come', () => { tapKey('KeyR'); setTimeout(() => tapKey('KeyL'), 200); },
+      '254,0,0,0 then 0,254,0,0', 1300);
+    check('the screen says which one counts', [on('Run'), on('Light')], 'false,true');
+    key('keydown', 'KeyW');
+    await sends('the light is on, and a key drives', [254, 254, 0, 0]);
+    await changes('starting a sequence takes all its ports over, also the ones that move later', () => tapKey('KeyR'), '254,0,0,0', 200);
+    check('the light button is off', on('Light'), false);
+    await changes('letting go of what it took over changes nothing', () => key('keyup', 'KeyW'), '', 100);
+    await wait(900);
+    tapKey('KeyB');
+    await sends('a dimmed light in a sequence', [0, 128, 0, 0]);
+    await changes('another sequence with the same port name stops the first one', () => tapKey('KeyR'), '254,0,0,0 then 0,254,0,128 then 0,0,0,0', 1500);
+    check('and it does not come back', on('Blink'), false);
+    tapKey('KeyO');
+    await wait(100);
+    check('a sequence without steps is over at once', on('Empty'), false);
+    tapKey('KeyB');
+    await wait(100);
+    page.dispatchEvent(new page.Event('blur'));
+    await changes('window loses focus: stops for good', () => {}, '0,0,0,0', 1000);
+    key('keydown', 'Space');
+    tapKey('KeyB');
+    await sends('it cannot be started while Space is held', [0, 0, 0, 0]);
+    key('keyup', 'Space');
+    tapKey('KeyB');
+    await wait(100);
+    await go('profiles');
+    await changes('leaving the screen stops it', () => {}, '', 900);
+    check('at zero', brick.sent, '0,0,0,0');
+  },
+
+  // Assigning a button, a trigger and a stick by using them, and the Stop button
+  async using() {
+    const controls = [
+      { type: 'slider', label: 'Go', h: 6, drives: 'Drive', keys: { up: ['KeyW'] } },
+      { type: 'joystick', label: 'Pad', x: 3, w: 5, h: 5, upDown: 'Drive', leftRight: 'Steering' },
+      { type: 'slider', label: 'Turn', x: 9, w: 6, drives: 'Steering', upright: false },
+      { type: 'button', label: 'Light', x: 9, y: 5, drives: 'Headlights', mode: 'switch' }];
+    await open({ storage: { sbrickWeb: JSON.stringify({ bricks: JSON.parse(known()).bricks, profiles: [{ name: 'Mine', layouts: { desktop: { controls } } }] }) } }, 'edit/Mine');
+    const choose = async label => { finger(cell(label), 'pointerdown'); finger(cell(label), 'pointerup'); await wait(100); };
+    const row = way => page.document.querySelector(`.input[data-way="${way}"]`);
+    const wants = async way => { row(way).querySelector('.assign').click(); await wait(100); };
+    const assigned = (...ways) => ways.map(way => [...row(way).querySelectorAll('.assigned')].map(button => button.innerText.trim().split('\n')[0]).join('+')).join();
+    const says = way => row(way).querySelector('[role=status]')?.textContent;
+    const use = async (axes, pressed) => { fake.gamepads = [gamepad('standard', axes, pressed)]; await wait(100); };
+    const rest = () => use([0, 0, 0, 0]);
+    const uses = async (...how) => { await use(...how); await rest(); };
+
+    await choose('Light');
+    await use([0, 0, 0, 0], { 0: 1 });
+    await wants('press');
+    check('a button that is held since before does not count', assigned('press'), '');
+    await rest();
+    await uses([0, 0, 0, 0], { 0: 1 });
+    check('assigns a button by using it', [assigned('press'), says('press')], 'Bottom face button,');
+    await uses([0, 0, 0, 0], { 3: 1 });
+    check('and only that one', assigned('press'), 'Bottom face button');
+    await wants('press');
+    await uses([0, 0, 0, 0], { 1: 1 });
+    check('not the Stop button: says so', [says('press'), assigned('press')], 'Right face button is Stop. Use something else, or choose another Stop button under Settings.,Bottom face button');
+    tapKey('Escape');
+
+    await choose('Go');
+    await wants('up');
+    await uses([0, 0, 0, 0], { 7: 0.4 });
+    check('a trigger that is only touched does not count', assigned('up'), 'W');
+    await uses([0, 0, 0, 0], { 7: 0.7 });
+    check('assigns a trigger, next to the key', assigned('up'), 'W+Right trigger');
+    await wants('down');
+    await uses([0, 0, 0, 0], { 0: 1 });
+    check('a button that is taken: says by which control', question()?.querySelector('p').textContent, 'Bottom face button moves Light already. Use it here instead?');
+    await answer('no');
+    await wants('down');
+    await uses([0, 0, 0, 0], { 7: 1 });
+    check('also from the other way of the same control', question()?.querySelector('p').textContent, 'Right trigger moves this control another way already. Use it here instead?');
+    await answer('no');
+    check('leave it there', assigned('up', 'down'), 'W+Right trigger,');
+
+    await choose('Turn');
+    await wants('down');
+    await uses([-0.8, 0.6, 0, 0]);
+    check('one direction of a stick, the one it is pushed to most', assigned('down', 'up'), 'Left stick left,');
+    await wants('stick');
+    check('a whole stick: asks for one', says('stick'), 'Push a stick on the controller. Esc cancels.');
+    await uses([0, 0, 0, 0], { 0: 1 });
+    check('a button is not a stick', says('stick'), 'That is not a stick. Push one of the two sticks, or press Esc.');
+    await uses([1, 0, 0, 0]);
+    check('a slider takes one axis of it, and keeps what it had', assigned('down', 'up'), 'Left stick left,Left stick right');
+
+    await choose('Pad');
+    await wants('stick');
+    await uses([0, 0, 0, -1]);
+    check('a joystick pad takes all of it', assigned('up', 'down', 'left', 'right'), 'Right stick up,Right stick down,Right stick left,Right stick right');
+    await wants('stick');
+    await uses([0, -1, 0, 0]);
+    check('a stick that is taken: says by which control', question()?.querySelector('p').textContent, 'Left stick moves Turn already. Use it here instead?');
+    await answer('no');
+    check('leave it there: nothing of it is taken', assigned('up'), 'Right stick up');
+    $('save').click();
+    await wait(300);
+    await go('drive/Mine');
+    await connect();
+    await use([0, 0, 0.5, -0.5]);
+    await sends('half a stick is half power, on both ways of the pad', [128, 0, 0, 129]);
+    await use([-1, 0, 0, 0]);
+    await sends('the other stick moves the slider', [0, 0, 0, 254]);
+    await use([0, 0, 0, 0], { 7: 0.5, 0: 1 });
+    await sends('the trigger and the button work', [128, 254, 0, 0]);
+    await rest();
+
+    // Stop on the controller
+    await go('settings');
+    check('Settings shows which button is Stop', $('padStop').textContent, 'Stop: Right face button');
+    const choosesStop = async pressed => { $('chooseStop').click(); await wait(100); await uses([0, 0, 0, 0], pressed); };
+    await choosesStop({ 0: 1 });
+    check('one that a control uses: says so and asks', question()?.querySelector('p').textContent, 'Bottom face button moves Light in Mine already. Make it Stop? Then it only stops.');
+    await answer('no');
+    check('keep the old one', $('padStop').textContent, 'Stop: Right face button');
+    $('chooseStop').click();
+    await wait(100);
+    tapKey('Escape');
+    await wait(100);
+    check('Esc cancels', $('choosing'), null);
+    await choosesStop({ 8: 1 });
+    check('a free one is taken at once, and remembered', [$('padStop').textContent, JSON.parse(fake.storage.sbrickWeb).controller.stop], 'Stop: Select,Select');
+    slide('A', 'pointerdown', 50);
+    await sends('the port tester runs', [128, 0, 0, 0]);
+    await use([0, 0, 0, 0], { 8: 1 });
+    await sends('the new Stop button stops it, too', [0, 0, 0, 0]);
+    slide('A', 'pointerup', 50);
+    await rest();
+    await choosesStop({ 0: 1 });
+    await answer('yes');
+    await go('drive/Mine');
+    await use([0, 0, 0, 0], { 0: 1 });
+    await sends('a Stop button that a control uses as well only stops', [0, 0, 0, 0]);
+    await rest();
+    await use([0, 0, 0, 0], { 1: 1, 7: 1 });
+    await use([0, 0, 0, 0], { 7: 1 });
+    await sends('the old one does not stop any more', [254, 0, 0, 0]);
+    await use([0, 0, 0, 0], { 7: 1, 0: 1 });
+    await sends('the new one does', [0, 0, 0, 0]);
+    await use([0, 0, 0, 0], { 7: 1 });
+    await sends('and the trigger that is still held does not go on', [0, 0, 0, 0]);
+    await rest();
+    const { storage } = fake;
+    await open({ storage }, 'settings');
+    check('the next visit knows it, too', $('padStop').textContent, 'Stop: Bottom face button');
+    await rest();
+    await choosesStop({ 7: 1 });
+    await answer('yes');
+    await go('drive/Mine');
+    await connect();
+    await use([0, 0, 0, 0], { 7: 0.4 });
+    await sends('a trigger that is Stop does not drive, not even half pressed', [0, 0, 0, 0]);
+    await rest();
+    await go('edit/Mine');
+    await choose('Go');
+    check('the editor says that it is Stop', assigned('up'), 'W+Right trigger (is Stop)');
+  },
+
+  // Builds a blinking light from an empty grid
+  async steps() {
+    await open({}, 'profiles');
+    $('new').click();
+    await wait(300);
+    const click = async element => { element.click(); await wait(100); };
+    const palette = kind => page.document.querySelector(`[data-kind="${kind}"]`);
+    const typeIn = async (id, text) => { $(id).value = text; $(id).dispatchEvent(new page.Event('change', { bubbles: true })); await wait(100); };
+    const steps = () => [...page.document.querySelectorAll('.step')].map(step => step.textContent.trim()).join(' | ');
+    await click(palette('button'));
+    await typeIn('label', 'Light');
+    await click($('drive'));
+    await wait(200);
+    await go(page.location.hash.replace('#/drive', 'edit'));
+    await click($('save'));
+    await wait(200);
+    await click($('drive'));
+    await wait(200);
+    check('while driving, a control without a port name: says so', $('nameless')?.innerText.replace(/\s+/g, ' '), 'Light has no port name yet, so it moves nothing. Edit the profile Leave it like this');
+    check('with a way to the editor', $('nameless').querySelector('.yes').href.split('#')[1], '/edit/New%20profile');
+    await answer('no');
+    check('leave it like this: it goes', $('nameless'), null);
+
+    await go('edit/New%20profile');
+    finger(cell('Light'), 'pointerdown');
+    finger(cell('Light'), 'pointerup');
+    await wait(100);
+    await typeIn('field-drives', 'Headlights');
+    await click(palette('sequence'));
+    check('a new sequence has one step', [page.document.querySelector('aside h2').textContent, steps()], 'Sequence button,1. Nothing moves, 1 s');
+    await typeIn('label', 'Blink');
+    const names = () => [...page.document.querySelectorAll('.port')].map(port => port.dataset.name);
+    const box = name => page.document.querySelector(`.port[data-name="${name}"]`), ticked = name => box(name).querySelector('m3e-checkbox').checked;
+    const tick = name => click(box(name).querySelector('m3e-checkbox'));
+    const setPower = (name, power) => typeIn(box(name).querySelector('input').id, power);
+    check('a step offers every port there is, and none is ticked', [names(), names().some(ticked)], 'Drive,Headlights,Steering,false');
+    await tick('Headlights');
+    check('a port that another control moves: asks', question()?.querySelector('p').textContent, 'Headlights is moved by Light already. Link them? Then moving one of them stops the sequence.');
+    await answer('other');
+    check('leave it out: the tick goes', [question(), steps(), ticked('Headlights')], ',1. Nothing moves, 1 s,false');
+    await typeIn('stepPort', 'headlights');
+    check('a typed name asks in the same place', box('Headlights').contains(question()), true);
+    await answer('link');
+    check('link them: the port is in the step, and the field is free again', [steps(), ticked('Headlights'), $('stepPort').value, saysHere('Linked with Light.')], '1. Headlights 100 %, 1 s,true,,true');
+    check('one port alone needs no power for all', $('allPowers'), null);
+    await setPower('Headlights', '60');
+    await tick('Drive');
+    await tick('Steering');
+    check('several ports are ticked, and do the same thing', steps(), '1. Headlights 60 %, Drive 60 %, Steering 60 %, 1 s');
+    await typeIn('allPowers', '80');
+    check('one number changes them all', [steps(), $('allPowers').value], '1. Headlights 80 %, Drive 80 %, Steering 80 %, 1 s,80');
+    await setPower('Drive', '-40');
+    check('or each has its own power', [steps(), $('allPowers').value], '1. Headlights 80 %, Drive -40 %, Steering 80 %, 1 s,');
+    await typeIn('allPowers', '-50');
+    check('backwards for all: not for a light', steps(), '1. Headlights 0 %, Drive -50 %, Steering -50 %, 1 s');
+    await typeIn('stepPort', 'winch');
+    check('a port that no brick has yet: by its name, and it is in the list', [steps(), names(), ticked('Winch')], '1. Headlights 0 %, Drive -50 %, Steering -50 %, Winch -50 %, 1 s,Drive,Headlights,Steering,Winch,true');
+    for (const name of ['Drive', 'Steering', 'Winch']) await tick(name);
+    check('and each can be taken out again', [steps(), names()], '1. Headlights 0 %, 1 s,Drive,Headlights,Steering');
+    await setPower('Headlights', '100');
+    await typeIn('seconds', '0.44');
+    check('a time in tenths of a second', steps(), '1. Headlights 100 %, 0.4 s');
+    await typeIn('seconds', '0');
+    check('but never none', steps(), '1. Headlights 100 %, 0.1 s');
+    await typeIn('seconds', '0.4');
+    await click($('addStep'));
+    await typeIn('seconds', '0.4');
+    await tick('Headlights');
+    check('a port of its own needs no question', [question(), steps()], ',1. Headlights 100 %, 0.4 s | 2. Headlights 100 %, 0.4 s');
+    await setPower('Headlights', '0');
+    await click($('addStep'));
+    await click($('removeStep'));
+    check('a step can be removed, and the one before it opens', [steps(), page.document.querySelector('legend').textContent], '1. Headlights 100 %, 0.4 s | 2. Headlights 0 %, 0.4 s,Step 2');
+    await click($('repeat'));
+    await click(page.document.querySelector('.input[data-way="press"] .assign'));
+    tapKey('KeyB');
+    await wait(100);
+    check('assigning a key keeps the step open', page.document.querySelector('legend').textContent, 'Step 2');
+    await click($('save'));
+    await wait(200);
+    await click($('drive'));
+    await wait(200);
+    await connect();
+    check('nothing is left to ask', question(), null);
+    await changes('the light that was built from an empty grid blinks', () => tapKey('KeyB'), '0,254,0,0 then 0,0,0,0 then 0,254,0,0 then 0,0,0,0', 1500);
+    await changes('until Stop', () => $('stop').click(), `${brick.sent}` === '0,0,0,0' ? '' : '0,0,0,0', 1000);
+    const { storage } = fake;
+    await open({ storage }, 'drive/New%20profile');
+    await connect();
+    await changes('and on the next visit again', () => tapKey('KeyB'), '0,254,0,0 then 0,0,0,0', 700);
+  },
+
+  // Export and import: what goes into a file, and what is taken from one
+  async files() {
+    const press = async (element, more = 100) => { element.click(); await wait(more); };
+    const saved = () => JSON.parse(fake.storage.sbrickWeb), names = () => saved().profiles.map(({ name }) => name);
+    const own = label => page.document.querySelector(`.own .profile[data-name="${label}"]`);
+    let last;
+    const catches = () => { page.HTMLAnchorElement.prototype.click = function () { const { download } = this; last = fetch(this.href).then(async file => [download, await file.text()]); }; };
+    const asked = () => $('importing')?.innerText.replace(/\s+/g, ' ').trim(), news = () => $('news').textContent;
+
+    // Everything out, the browser's data cleared, and everything back
+    await open({ storage: {} }, 'profiles');
+    catches();
+    check('nothing to export yet', $('export').disabled, true);
+    const controls = [
+      { type: 'joystick', label: 'Go', w: 5, h: 5, upDown: 'Drive', leftRight: 'Steering', keys: { up: ['KeyW', 'ArrowUp'], right: ['KeyD'] }, pad: { up: ['Right trigger'] } },
+      { type: 'slider', label: 'Winch', x: 5, w: 2, h: 6, drives: 'Winch', springs: false, top: 80, keys: { down: ['KeyQ'], up: ['KeyE'] } },
+      { type: 'button', label: 'Light', x: 8, icon: 'flare', drives: 'Headlights', mode: 'switch', power: 60, keys: { press: ['KeyL'] } },
+      { type: 'sequence', label: 'Blink', x: 11, repeat: true, keys: { press: ['KeyB'] }, steps: [{ set: { Headlights: 100, Winch: -30 }, seconds: 0.5 }, { set: {}, seconds: 0.4 }] },
+    ];
+    const bricks = [{ id: '0D23FC198763', model: 'sbrick', name: 'SBrick' }];
+    const mine = { name: 'Mine é / 1', bricks, layouts: { desktop: { columns: 20, rows: 12, controls } } };
+    await open({ storage: { sbrickWeb: JSON.stringify({ ...JSON.parse(known()), controller: { stop: 'Left bumper' }, profiles: [mine, { name: 'Second' }] }) } }, 'profiles');
+    catches();
+    await press($('export'));
+    const [name, everything] = await last, before = JSON.stringify(JSON.parse(everything));
+    check('export everything: named by the day', /^sbrick-everything-\d{4}-\d\d-\d\d\.json$/.test(name), true);
+    check('with the format, its version and the model of each brick', [JSON.parse(everything).format, JSON.parse(everything).version, JSON.parse(everything).bricks.map(({ model }) => model)], 'sbrick-web,1,sbrick,sbrick');
+    await open({ storage: {} }, 'profiles');
+    check('the browser\'s data is gone', [!!own('Second'), fake.storage.sbrickWeb], 'false,');
+    await bring(everything, 'mine.json');
+    check('import: shows what is in the file, and asks', asked(), 'In mine.json: 2 profiles: Mine é / 1 and Second The ports of 2 bricks: SBrick (8763) and SBrick (A1B2) Stop on the controller: Left bumper Add Cancel');
+    check('until then, nothing changes', fake.storage.sbrickWeb, undefined);
+    await press(question().querySelector('.add'));
+    check('then it is all back, to the last letter', JSON.stringify(saved()) === before, true);
+    check('and it says so', news(), 'mine.json is imported. New here: the ports of SBrick, the ports of SBrick, Mine é / 1, Second, and Stop on the controller (Left bumper).');
+    await bring(everything, 'mine.json');
+    await press(question().querySelector('.add'));
+    check('the same file again changes nothing', [news(), JSON.stringify(saved()) === before], 'mine.json: all of it was here already.,true');
+    await go(`drive/${encodeURIComponent('Mine é / 1')}`);
+    await connect();
+    check('and only the port that no brick has is left to ask', question()?.querySelector('p').textContent, 'No port is called Winch yet. Which one is it?');
+    key('keydown', 'ArrowUp');
+    key('keydown', 'KeyD');
+    tapKey('KeyL');
+    await sends('and it drives', [254, 152, 0, 255]);
+    key('keyup', 'ArrowUp');
+    key('keyup', 'KeyD');
+
+    // Import while a brick is connected, and what is here already
+    await go('settings');
+    typeName('A', 'Winch');
+    await wait(100);
+    await go('profiles');
+    check('leaving the screen takes the message along', news(), '');
+    await press(own('Second').querySelector('.edit'), 300);
+    $('profileName').value = 'Changed';
+    $('profileName').dispatchEvent(new page.Event('change', { bubbles: true }));
+    await go('profiles');
+    const now = JSON.stringify(saved()), changed = JSON.parse(everything);
+    changed.profiles[1].layouts.desktop.rows = 10;
+    changed.controller.stop = 'Home';
+    brick.packets = [];
+    await bring(changed, 'mine.json');
+    check('what is here, but not the same: says what', asked().split('Home ')[1].split('. ')[0], 'What you have is different: Second, the ports of SBrick (8763), and the controller\'s Stop button (Left bumper)');
+    check('and what Add and Replace do', asked().split('). ')[1], 'Add keeps what you have. A profile from the file with the same name gets a number. Replace takes them from the file, and keeps everything else. Your changes to Second that are not saved yet get lost. Add Replace Cancel');
+    await wait(1200);
+    check('the page does not pause: the brick stays connected', [brick.hangUps, brick.packets.length > 5], '0,true');
+    await press(question().querySelector('.no'));
+    check('Cancel changes nothing', [question(), JSON.stringify(saved()) === now], ',true');
+    await bring(changed);
+    await press(question().querySelector('.add'));
+    check('Add keeps what you have', [names(), saved().bricks[0].ports.A.name, saved().controller.stop], 'Mine é / 1,Second,Second 2,Winch,Left bumper');
+    check('and the profile that was being changed', own('Second').innerText.includes('not saved yet'), true);
+    await press(own('Second 2').querySelector('.delete'));
+    await press(question().querySelector('.yes'));
+    await bring(changed);
+    await press(question().querySelector('.replace'));
+    check('Replace takes the ones from the file', [names(), saved().bricks[0].ports.A.name, saved().controller.stop, saved().profiles[1].layouts.desktop.rows], 'Mine é / 1,Second,Drive,Home,10');
+    check('also instead of changes that were not saved', own('Second').innerText.includes('not saved yet'), false);
+    await bring(file({ profiles: [{ name: 'mine É / 1' }, { name: 'Demo' }] }));
+    await press(question().querySelector('.replace'));
+    check('and keeps what is not in it. Small letters or not, it is the same name. An example keeps its name.', [names(), saved().bricks.length], 'mine É / 1,Second,Demo 2,2');
+
+    // One profile, for somebody else
+    await go('settings');
+    catches();
+    await press($('saveLog'));
+    const [, log] = await last;
+    check('the log has what came in, and what it took the place of', ['importing mine.json: Add', 'importing test.json: Replace', 'saved the profile "Second 2": {', 'replaced the profile "Second". It was: {', 'replaced the ports of SBrick (8763). They were port A: motor "Winch"',
+      'Stop on the controller is now: Home', 'saved the profile "Demo 2": {'].filter(line => !log.includes(`  ${line}`)), '');
+    await go('profiles');
+    fake.storage.sbrickWeb = JSON.stringify({ ...saved(), profiles: [...saved().profiles, { name: 'From another tab' }] });
+    await press($('export'));
+    check('export everything has what another tab has saved, too', JSON.parse((await last)[1]).profiles.at(-1).name, 'From another tab');
+    await press(own('Second').querySelector('.export'));
+    const [oneName, one] = await last;
+    check('export one profile: named after it', oneName, 'sbrick-profile-Second.json');
+    check('it has no port setup and no Stop button', [Object.keys(JSON.parse(one)), JSON.parse(one).bricks.length, JSON.parse(one).profiles.map(({ name }) => name)], 'format,version,bricks,profiles,0,Second');
+    const crawler = { id: '0D23FC190001', model: 'sbrick', name: 'Crawler' }, trailer = { id: '0D23FC190002', model: 'sbrick', name: 'Trailer' };
+    const theirs = file({ bricks: [], profiles: [{ ...mine, name: 'Theirs', bricks: [crawler, trailer] }] });
+    const team = async () => { await press(question().querySelector('.add')); return saved().profiles.find(({ name }) => name === 'Theirs').bricks.map(({ id, name }) => `${name} ${id.slice(-4)}`); };
+    await bring(theirs);
+    check('a brick that is not known here: asks which one takes its place', asked().split('Theirs ')[1].split('? ')[0], 'This browser does not know Crawler (0001), the brick of Theirs. Which one should take its place');
+    await pick($(`instead-${crawler.id}`), 'SBrick (8763)');
+    check('one brick alone has nothing in common with another', asked().includes('move together'), false);
+    await pick($(`instead-${trailer.id}`), 'SBrick (A1B2)');
+    check('two bricks with the same port names: says that they move together', asked().includes('Another brick of this profile has ports called Drive, Headlights, and Steering, too. They will move together.'), true);
+    await pick($(`instead-${trailer.id}`), 'SBrick (8763)');
+    check('one brick can take both places', await team(), 'SBrick 8763');
+    await bring(theirs);
+    await press(own('Theirs').querySelector('.delete'));
+    await press(own('Theirs').querySelector('.yes'));
+    check('without an answer, the driving screen asks later', await team(), 'Crawler 0001,Trailer 0002');
+    await open({ storage: {} }, 'profiles');
+    await bring(theirs);
+    check('a browser without any brick has nothing to choose', [asked().includes('When you drive, the app asks about the brick you connect.'), page.document.querySelector('m3e-select')], 'true,');
+    await team();
+    await go('drive/Theirs');
+    await connect();
+    await answer('instead');
+    check('and there the brick takes its place', saved().profiles[0].bricks.map(({ name }) => name), 'Trailer,SBrick');
+
+  },
+
+  // What a file may lack, and what it must not have
+  async refusing() {
+    const press = async (element, more = 100) => { element.click(); await wait(more); };
+    const own = label => page.document.querySelector(`.own .profile[data-name="${label}"]`);
+    await open({ storage: {} }, 'profiles');
+    await bring(file({ bricks: [{ id: '0D23FC198763', ports: { A: { type: 'motor', name: 'drive' } } }], profiles: [{ layouts: { desktop: { controls: [{ type: 'button', drives: 'DRIVE', later: 1 }] } } }] }));
+    await press(question().querySelector('.add'));
+    check('missing fields get the standard value, and unknown ones are left out', fake.storage.sbrickWeb, JSON.stringify({ format: 'sbrick-web', version: 1, controller: { stop: 'Right face button' },
+      bricks: [{ id: '0D23FC198763', model: 'sbrick', name: 'SBrick', ports: { A: { type: 'motor', name: 'Drive', reverse: false }, B: { type: 'unused', name: '', reverse: false }, C: { type: 'unused', name: '', reverse: false }, D: { type: 'unused', name: '', reverse: false } } }],
+      profiles: [{ name: 'Profile', bricks: [], layouts: { desktop: { columns: 16, rows: 9, controls: [{ type: 'button', label: '', x: 0, y: 0, w: 2, h: 2, icon: 'lightbulb', drives: 'Drive', mode: 'hold', power: 100, keys: {}, pad: {} }] } } }] }));
+    const with1 = control => file({ profiles: [{ layouts: { desktop: { controls: [control] } } }] }), button1 = more => with1({ type: 'button', ...more });
+    const AT = 'file › profiles 1 › layouts › desktop › controls 1', state = fake.storage.sbrickWeb;
+    for (const [what, content, why] of [
+      ['half a file', state.slice(0, -20), 'It is not a JSON file, or a part of it is missing.'],
+      ['another kind of file', '[1, 2]', 'It is not a file from this app.'],
+      ['nothing at all', 'null', 'It is not a file from this app.'],
+      ['a newer version', { ...file({ profiles: 'new' }), version: 2 }, 'It is from a newer version of this app: its format has the number 2, and this app only knows 1.'],
+      ['no version', { format: 'sbrick-web' }, 'version should be a whole number from 1 to 1, but is missing.'],
+      ['an empty one', file(), 'There are no bricks and no profiles in it.'],
+      ['too much of it', ' '.repeat(5e6 + 1), 'It is too big. The browser could not keep it.'],
+      ['another model', file({ bricks: [{ id: '0D23FC198763', model: 'light' }] }), 'file › bricks 1 › model should be sbrick, but is "light".'],
+      ['a brick without its ID', file({ bricks: [{ name: 'X' }] }), 'file › bricks 1 › id should be the ID of a brick, such as 0D23FC198763, but is missing.'],
+      ['a port that is something else', file({ bricks: [{ id: '0D23FC198763', ports: { A: { type: 'toString' } } }] }), 'file › bricks 1 › ports › A › type should be motor or servo or light or unused, but is "toString".'],
+      ['a brick twice', file({ bricks: [{ id: '0D23FC198763' }, { id: '0D23FC198763' }] }), '0D23FC198763 is in it twice.'],
+      ['a name twice', file({ profiles: [{ name: 'A' }, { name: 'a' }] }), 'a is in it twice.'],
+      ['no name', file({ profiles: [{ name: ' ' }] }), 'file › profiles 1 › name should be a name, but is " ".'],
+      ['a control that does not exist', with1({ type: 'constructor' }), `${AT} › type should be button or slider or joystick or sequence, but is "constructor".`],
+      ['too much power', button1({ power: 101 }), `${AT} › power should be a number from -100 to 100, but is 101.`],
+      ['power that is a text', button1({ power: '50' }), `${AT} › power should be a number from -100 to 100, but is "50".`],
+      ['too much power in a step', with1({ type: 'sequence', steps: [{ set: { Drive: -200 } }] }), `${AT} › steps 1 › set › Drive should be a number from -100 to 100, but is -200.`],
+      ['a step without time', with1({ type: 'sequence', steps: [{ seconds: 0 }] }), `${AT} › steps 1 › seconds should be a number from 0.1 to 600, but is 0.`],
+      ['Space for something else', button1({ keys: { press: ['Space'] } }), `${AT} › keys › press 1 should be a key that can be assigned, but is "Space".`],
+      ['a Stop button that no controller has', file({ controller: { stop: 'Nothing' }, bricks: [{ id: '0D23FC198763' }] }), 'file › controller › stop should be a name that this app knows, but is "Nothing".'],
+      ['a control outside of the grid', button1({ x: 15 }), `${AT} lies outside of the grid, or on another control.`],
+      ['two controls on one place', file({ profiles: [{ layouts: { desktop: { controls: [{ type: 'button' }, { type: 'button', x: 1 }] } } }] }), `${AT.replace(/1$/, '2')} lies outside of the grid, or on another control.`],
+      ['half a cell', button1({ x: 0.5 }), `${AT} › x should be a whole number from 0 to 64, but is 0.5.`],
+      ['a list instead of a profile', file({ profiles: [[]] }), 'file › profiles 1 should be a group in { }, but is [].'],
+    ]) {
+      await bring(content);
+      check(`${what}: changes nothing and says why`, [$('news').textContent, question(), fake.storage.sbrickWeb === state], `test.json was not imported, and nothing has changed. ${why},,true`);
+    }
+    const readme = await (await fetch('README.md')).text();
+    await bring(readme.split('```json')[1].split('```')[0]);
+    check('the example in the README is a file that the app takes', $('importing')?.innerText.includes('9398 with trailer'), true);
+    await bring(file({ profiles: [{ name: 'Half \ud83d' }] }));
+    await press(question().querySelector('.add'));
+    await press(own('Half \ufffd').querySelector('.edit'), 300);
+    check('half a letter in a name does not break the page', $('profileName')?.value, 'Half \ufffd');
+  },
+
+  // Which bricks and ports a profile moves
+  async team() {
+    const twin = new FakeBrick({ name: 'Trailer', id: twinId });
+    const port = (type, name) => ({ type, name });
+    const setup = (bricks, winch = port('motor', 'Winch')) => ({ sbrickWeb: JSON.stringify({
+      bricks: [{ id: '0D23FC198763', name: 'Crawler', ports: { A: port('motor', 'Drive') } }, { id: '0D23FC19A1B2', name: 'Trailer', ports: { A: winch, B: port('motor', 'Engine') } }],
+      profiles: [{ name: 'Two / é #1', bricks, layouts: { desktop: { controls: [
+        { type: 'slider', label: 'Go', h: 6, drives: 'Drive', keys: { up: ['KeyW'] } }, { type: 'slider', label: 'Pull', x: 4, h: 6, drives: 'Winch', keys: { up: ['KeyE'] } }] } } }] }) });
+    const crawler = { id: '0D23FC198763', model: 'sbrick', name: 'Crawler' }, trailer = { id: '0D23FC19A1B2', model: 'sbrick', name: 'Trailer' };
+    const TWO = `drive/${encodeURIComponent('Two / é #1')}`;
+    const bricksOf = () => JSON.parse(fake.storage.sbrickWeb).profiles[0].bricks.map(({ name }) => name);
+
+    await open({ storage: setup([crawler, trailer]) }, TWO);
+    check('the bar names both bricks before they are there', bar().replace(/\s+/g, ' ').includes('Two / é #1 Crawler not connected Trailer not connected'), true);
+    brick.name = 'Crawler';
+    near = [brick];
+    brick = near[0] = new FakeBrick({ name: 'Crawler' });
+    await connect();
+    near = [twin];
+    await connect();
+    check('two bricks of the profile: no question, and no Connect', [question(), $('connect')], ',');
+    key('keydown', 'KeyW');
+    key('keydown', 'KeyE');
+    await sends('one profile drives two bricks', [254, 0, 0, 0]);
+    check('each by its own port names', twin.sent, '254,0,0,0');
+    $('stop').click();
+    await sends('Stop stops both', [0, 0, 0, 0]);
+    check('the second one, too', twin.sent, '0,0,0,0');
+    key('keyup', 'KeyW');
+    key('keyup', 'KeyE');
+
+    await open({ storage: setup([crawler]) }, TWO);
+    near = [new FakeBrick({ name: 'Trailer', id: twinId })];
+    await connect();
+    check('another brick than the profile expects: says so and asks', question()?.innerText.replace(/\s+/g, ' '), 'Trailer is connected, but this profile is for Crawler. Use it, too? Add it Use it instead of Crawler Leave it out');
+    key('keydown', 'KeyE');
+    await wait(200);
+    check('and it does not move until there is an answer', near[0].sent, '0,0,0,0');
+    key('keyup', 'KeyE');
+    await answer('no');
+    check('leave it out: the question goes, the profile stays', [question(), bricksOf()], ',Crawler');
+    await go('profiles');
+    await go(TWO);
+    await answer('instead');
+    check('use it instead: the profile is for that brick now', [bricksOf(), bar().includes('Crawler')], 'Trailer,false');
+    key('keydown', 'KeyE');
+    await wait(200);
+    check('and it drives', near[0].sent, '254,0,0,0');
+    key('keyup', 'KeyE');
+
+    check('a name that no port has: asks which one it is', question()?.querySelector('p').textContent, 'No port is called Drive yet. Which one is it?');
+    check('and there is no answer yet', question().querySelector('.yes').disabled, true);
+    await pick($('which'), 'Port B: Engine');
+    check('a port that has a name: says what changes', question().innerText.includes('It is called Engine now. The new name counts in every profile.'), true);
+    await pick($('which'), 'Port C: not used');
+    check('a port that is not used: asks what is on it', [question().querySelector('.yes').disabled, !!$('what')], 'true,true');
+    await pick($('what'), 'Motor');
+    await answer('yes');
+    check('then it is saved in the port setup', JSON.stringify(JSON.parse(fake.storage.sbrickWeb).bricks[1].ports.C), '{"type":"motor","name":"Drive","reverse":false}');
+    key('keydown', 'KeyW');
+    await wait(200);
+    check('and moves', [near[0].sent, question()], '0,254,0,0,');
+    key('keyup', 'KeyW');
+
+    await open({ storage: setup([], port('unused', '')) }, TWO);
+    near = [new FakeBrick({ name: 'Trailer', id: twinId })];
+    await connect();
+    check('a profile without a brick takes the first one', bricksOf(), 'Trailer');
+    await answer('no');
+    check('leave a name out: the next one is asked about', question()?.querySelector('p').textContent, 'No port is called Winch yet. Which one is it?');
+    key('keydown', 'Enter', {}, $('which'));
+    await wait(200);
+    check('Enter works a question, also while driving', option('Port A: not used') !== undefined, true);
+    await answer('no');
+    check('until there are none', question(), null);
+    await go('drive/Nobody');
+    check('a profile that does not exist: shows the list', saysHere('New profile'), true);
+  },
+
+  async profiles() {
+    await open({}, 'profiles');
+    const own = () => [...page.document.querySelectorAll('.own .profile')], names = () => own().map(card => card.dataset.name);
+    const saved = () => JSON.parse(fake.storage.sbrickWeb).profiles;
+    const press = async (element, more = 100) => { element.click(); await wait(more); };
+    const typeIn = async (id, text) => { $(id).value = text; $(id).dispatchEvent(new page.Event('change', { bubbles: true })); await wait(100); };
+    check('the examples are there, and nothing else', [names().length, [...page.document.querySelectorAll('.profile')].map(card => card.dataset.name)], '0,LEGO Technic 9398,Demo');
+    check('an example can be driven or copied, not changed', [...page.document.querySelector('.profile').querySelectorAll('m3e-button')].map(button => button.textContent.trim()), 'Drive,Copy');
+    await press(page.document.querySelector('.profile .copy'), 300);
+    check('a copy opens in the editor, under its own name', [page.location.hash, $('profileName').value], '#/edit/LEGO%20Technic%209398%202,LEGO Technic 9398 2');
+    check('with everything on it', page.document.querySelectorAll('#grid .cell').length, 2);
+    check('nothing to save or to discard yet', [$('save').disabled, $('discard').disabled], 'true,true');
+
+    // What is being driven stays as it is until Save
+    await typeIn('profileName', 'demo');
+    check('a name that is taken cannot be saved, in small letters either', [$('save').disabled, saysHere('Another profile has this name')], 'true,true');
+    await typeIn('profileName', '  ');
+    check('nor can no name', [$('save').disabled, saysHere('A profile needs a name')], 'true,true');
+    for (const name of ['demo', ' ']) {
+      await typeIn('profileName', 'Mine');
+      await typeAndSave('profileName', name);
+    }
+    check('not even with a quick tap on Save', saved().map(({ name }) => name), 'LEGO Technic 9398 2');
+    await typeIn('profileName', 'Mine');
+    finger(cell('Light'), 'pointerdown');
+    finger(cell('Light'), 'pointerup');
+    await wait(100);
+    await press($('remove'));
+    check('Drive says that it is the saved one', $('drive').textContent.trim(), 'Drive as last saved');
+    await press($('drive'), 300);
+    check('a change that is not saved yet: drives the old one', [page.location.hash, !!cell('Light')], '#/drive/LEGO%20Technic%209398%202,true');
+    await go('profiles');
+    check('the list says so', own()[0].innerText.includes('It has changes that are not saved yet.'), true);
+    await press(own()[0].querySelector('.edit'), 300);
+    check('and the editor still has them', [$('profileName').value, page.document.querySelectorAll('#grid .cell').length], 'Mine,1');
+    await press($('discard'));
+    await press($('discarding').querySelector('.no'));
+    check('discard: asks, and keeps them', $('profileName').value, 'Mine');
+    await press($('discard'));
+    await press($('discarding').querySelector('.yes'));
+    check('or throws them away', [$('profileName').value, page.document.querySelectorAll('#grid .cell').length], 'LEGO Technic 9398 2,2');
+    await typeAndSave('profileName', '50 % / é');
+    await wait(200);
+    check('a new name moves the profile, whatever is in it', [page.location.hash, saved().map(({ name }) => name), $('save').disabled], '#/edit/50%20%25%20%2F%20%C3%A9,50 % / é,true');
+    await press($('drive'), 300);
+    check('and it drives under that name', bar().includes('50 % / é'), true);
+
+    await go('profiles');
+    await press($('new'), 300);
+    const rows = Math.min(16, Math.max(6, Math.round(16 * page.screen.height / page.screen.width)));
+    check('a new profile is empty, with the shape of the screen', [page.document.querySelectorAll('#grid .cell').length, $('columns').value, $('rows').value], `0,16,${rows}`);
+    await go('profiles');
+    check('and is in the list at once', names(), '50 % / é,New profile');
+    const { storage } = fake;
+    await open({ storage }, 'profiles');
+    check('the next visit has them, too', names(), '50 % / é,New profile');
+    await press(own()[0].querySelector('.delete'));
+    await press(question().querySelector('.no'));
+    check('delete: asks, and keeps it', names(), '50 % / é,New profile');
+    await press(own()[0].querySelector('.delete'));
+    await press(question().querySelector('.yes'));
+    check('or deletes it, and only it', [names(), saved().map(({ name }) => name)], 'New profile,New profile');
+    storage.sbrickWeb = JSON.stringify({ ...JSON.parse(storage.sbrickWeb), profiles: [...saved(), { name: 'From another tab' }] });
+    await press($('new'), 300);
+    await go('profiles');
+    check('a change keeps what another tab has saved', names(), 'New profile,From another tab,New profile 2');
+    await press(own()[2].querySelector('.delete'));
+    await press(question().querySelector('.yes'));
+    await press($('new'), 300);
+    await go('profiles');
+    check('a new profile that gets the name of a deleted one: no question about it', [names(), question()], 'New profile,From another tab,New profile 2,');
+  },
+
+  // Rebuilds the 9398 from an empty grid, only with what a user can click and drag
+  async editor() {
+    await open({}, 'profiles');
+    $('new').click();
+    await wait(300);
+    const grid = () => $('grid'), palette = kind => page.document.querySelector(`[data-kind="${kind}"]`);
+    const at = (x, y) => { const { left, top, width, height } = grid().getBoundingClientRect(); return { clientX: left + width * x / $size.columns, clientY: top + height * y / $size.rows }; };
+    const $size = { columns: 16, rows: 9 };
+    const drag = async (element, from, to, end = 'pointerup') => { // in cells
+      element.dispatchEvent(new page.PointerEvent('pointerdown', { pointerId: 1, bubbles: true, ...from }));
+      for (const share of [0.3, 0.7, 1]) element.dispatchEvent(new page.PointerEvent('pointermove', { pointerId: 1, bubbles: true,
+        clientX: from.clientX + (to.clientX - from.clientX) * share, clientY: from.clientY + (to.clientY - from.clientY) * share }));
+      element.dispatchEvent(new page.PointerEvent(end, { pointerId: 1, bubbles: true, ...to }));
+      element.click(); // as Chrome does after a press and a release on the same element
+      await wait(100);
+    };
+    const boxes = () => [...page.document.querySelectorAll('#grid .cell')].map(cell => cell.style.gridArea.replaceAll('span ', '')).join(' | ');
+    const typeIn = async (id, text) => { $(id).value = text; $(id).dispatchEvent(new page.Event('change', { bubbles: true })); await wait(100); };
+    const middle = element => { const { left, top, width, height } = element.getBoundingClientRect(); return { clientX: left + width / 2, clientY: top + height / 2 }; };
+    const assign = async (way, code) => { page.document.querySelector(`.input[data-way="${way}"] .assign`).click(); await wait(100); tapKey(code); await wait(100); };
+    const keysOf = way => [...page.document.querySelectorAll(`.input[data-way="${way}"] .assigned`)].map(button => button.innerText.trim().split('\n')[0]);
+
+    await typeIn('rows', '9');
+    await drag(palette('joystick'), middle(palette('joystick')), at(4.6, 4.6));
+    check('a control dragged from the palette lands where it is dropped', boxes(), '3 / 3 / 5 / 5');
+    check('and is chosen', page.document.querySelector('aside h2').textContent, 'Joystick pad');
+    await drag(palette('button'), at(5, 5), at(5, 6));
+    check('on top of another one: it lands in the nearest free place', boxes(), '3 / 3 / 5 / 5 | 8 / 5 / 2 / 2');
+    $('remove').click();
+    await wait(100);
+    await drag(palette('button'), middle(palette('button')), { clientX: 5, clientY: 5 });
+    check('next to the grid: nowhere', boxes(), '3 / 3 / 5 / 5');
+    await drag(palette('button'), middle(palette('button')), at(12, 4), 'pointercancel');
+    check('nor if the system takes the finger away', boxes(), '3 / 3 / 5 / 5');
+    palette('button').click();
+    await wait(100);
+    check('a click puts it in the first free place', boxes(), '3 / 3 / 5 / 5 | 1 / 1 / 2 / 2');
+    const [pad, light] = page.document.querySelectorAll('#grid .cell');
+    await drag(light, at(1, 1), at(13, 5));
+    check('it moves by its middle', boxes(), '3 / 3 / 5 / 5 | 5 / 13 / 2 / 2');
+    await drag(light, at(13, 5), at(4, 6), '');
+    const [landing] = page.document.querySelectorAll('.landing');
+    check('across another control it follows the pointer, and a frame shows where it will land', [boxes(), landing?.style.gridArea.replaceAll('span ', '')], '3 / 3 / 5 / 5 | 6 / 4 / 2 / 2,8 / 4 / 2 / 2');
+    light.dispatchEvent(new page.PointerEvent('pointercancel', { pointerId: 1, bubbles: true }));
+    await wait(100);
+    check('if the system takes the finger away, it goes back', [boxes(), page.document.querySelector('.landing')], '3 / 3 / 5 / 5 | 5 / 13 / 2 / 2,');
+    await drag(light, at(13, 5), at(4, 6));
+    check('let go there, it lands in the nearest free place', boxes(), '3 / 3 / 5 / 5 | 8 / 4 / 2 / 2');
+    await drag(light, middle(light), at(4, 1));
+    check('so it gets past the other one', boxes(), '3 / 3 / 5 / 5 | 1 / 4 / 2 / 2');
+    key('keydown', 'ArrowDown', {}, light);
+    await wait(100);
+    check('the arrow keys jump over it as well', boxes(), '3 / 3 / 5 / 5 | 8 / 4 / 2 / 2');
+    key('keydown', 'ArrowDown', {}, light);
+    await wait(100);
+    check('but not off the grid', boxes(), '3 / 3 / 5 / 5 | 8 / 4 / 2 / 2');
+    await drag(light, middle(light), at(30, 5));
+    check('and at the edge', boxes(), '3 / 3 / 5 / 5 | 5 / 15 / 2 / 2');
+    await drag(pad.querySelector('.corner'), at(7, 7), at(8, 8));
+    check('it grows by its corner', boxes(), '3 / 3 / 6 / 6 | 5 / 15 / 2 / 2');
+    await drag(pad.querySelector('.corner'), at(8, 8), at(1, 1));
+    check('and shrinks only so far', boxes(), '3 / 3 / 3 / 3 | 5 / 15 / 2 / 2');
+    for (let i = 0; i < 3; i++) for (const code of ['ArrowRight', 'ArrowDown']) key('keydown', code, { shiftKey: true }, pad);
+    key('keydown', 'ArrowLeft', {}, pad);
+    await wait(100);
+    check('the arrow keys do the same', boxes(), '3 / 2 / 6 / 6 | 5 / 15 / 2 / 2');
+
+    // The settings of a control
+    check('the chosen one is the one moved last', page.document.querySelector('aside h2').textContent, 'Joystick pad');
+    await typeIn('label', 'Drive');
+    await pick($('field-upDown'), 'Drive');
+    await typeIn('field-leftRight', 'drive');
+    check('a port name that is used already: asks', question()?.querySelector('p').textContent, 'Drive is moved by Drive already. Link them? Then the one moved last counts.');
+    await answer('other');
+    check('another name: back to the field', [question(), page.document.activeElement.id, $('field-leftRight').value], ',field-leftRight,');
+    await typeIn('field-leftRight', 'steering');
+    check('a name is the same in small letters', $('field-leftRight').value, 'Steering');
+    for (const [way, codes] of Object.entries({ up: ['KeyW', 'ArrowUp'], down: ['KeyS', 'ArrowDown'], left: ['KeyA', 'ArrowLeft'], right: ['KeyD', 'ArrowRight'] })) for (const code of codes) await assign(way, code);
+    check('shows the keys as they are printed', ['up', 'left'].map(keysOf), 'W,↑,A,←');
+    finger(light, 'pointerdown');
+    finger(light, 'pointerup');
+    await wait(100);
+    check('a press chooses another control', page.document.querySelector('aside h2').textContent, 'Button');
+    await typeIn('label', 'Light');
+    $('pick').click();
+    await wait(200);
+    check('about 60 icons to choose from', page.document.querySelectorAll('.icons m3e-icon-button').length > 55, true);
+    page.document.querySelector('.icons [title="flashlight on"]').click();
+    await typeIn('field-drives', 'Headlights');
+    $('mode').click();
+    await assign('press', 'KeyL');
+    await typeIn('power', '500');
+    check('a number stops at its limit', $('power').value, '100');
+    $('save').click();
+    await wait(300);
+    $('drive').click();
+    await wait(300);
+    await connect();
+    check('nothing is left to ask', question(), null);
+    key('keydown', 'ArrowUp');
+    key('keydown', 'KeyD');
+    key('keydown', 'KeyL');
+    await sends('rebuilt from an empty grid, it drives like the 9398', [254, 254, 0, 255]);
+    check('with the new icon', cell('Light').querySelector('m3e-icon').name, 'flashlight_on');
+    $('stop').click();
+    for (const code of ['ArrowUp', 'KeyD', 'KeyL']) key('keyup', code);
+
+    // The grid
+    await go(page.location.hash.replace('#/drive', 'edit'));
+    const before = boxes();
+    await typeIn('columns', '32');
+    check('twice as many cells: the same picture', boxes(), before.replace(/(\d+) \/ (\d+) \/ (\d+) \/ (\d+)/g, (_, y, x, h, w) => `${y} / ${x * 2 - 1} / ${h} / ${w * 2}`));
+    await typeIn('columns', '16');
+    check('and back', boxes(), before);
+    await typeIn('columns', '4');
+    check('too few cells for the controls: says so and changes nothing', [saysHere('With so few cells, a control would get too small.'), boxes(), $('columns').value], ['true', before, '16']);
+  },
+
+  async assigning() {
+    const controls = [
+      { type: 'slider', label: 'Go', h: 6, drives: 'Drive', keys: { up: ['KeyW'], down: ['KeyS'] }, pad: { up: ['Right trigger'] } },
+      { type: 'button', label: 'Horn', x: 4, drives: 'Headlights', keys: { press: ['KeyL'] } }];
+    await open({ storage: { sbrickWeb: JSON.stringify({ bricks: JSON.parse(known()).bricks, profiles: [{ name: 'Mine', layouts: { desktop: { controls } } }] }) } }, 'edit/Mine');
+    const choose = async label => { finger(cell(label), 'pointerdown'); finger(cell(label), 'pointerup'); await wait(100); };
+    const row = way => page.document.querySelector(`.input[data-way="${way}"]`);
+    const wants = async way => { row(way).querySelector('.assign').click(); await wait(100); };
+    const assigned = way => [...row(way).querySelectorAll('.assigned')].map(button => button.innerText.trim().split('\n')[0]);
+    const says = way => row(way).querySelector('[role=status]')?.textContent;
+    await choose('Go');
+    check('shows what is assigned, the controller included', [assigned('up'), assigned('down')], 'W,Right trigger,S');
+    await wants('up');
+    check('asks for a key', says('up'), 'Press a key, or use a button, a trigger or a stick on the controller. Esc cancels.');
+    tapKey('Escape');
+    await wait(100);
+    check('Esc cancels', [says('up'), assigned('up')], ',W,Right trigger');
+    await wants('up');
+    for (const code of ['Tab', 'Enter', 'CapsLock', 'ControlLeft', 'AltRight', 'MetaLeft']) {
+      const event = new page.KeyboardEvent('keydown', { code, bubbles: true, cancelable: true });
+      page.document.body.dispatchEvent(event);
+      await wait(50);
+      check(`${code} cannot be assigned`, [/cannot be assigned/.test(says('up')), event.defaultPrevented], 'true,true');
+    }
+    tapKey('Space');
+    await wait(100);
+    check('nor can Space', says('up'), 'Space is always Stop. Press another key.');
+    tapKey('KeyI');
+    await wait(100);
+    check('a free key is taken at once', [assigned('up'), says('up')], 'W,I,Right trigger,');
+    tapKey('KeyO');
+    await wait(100);
+    check('and only that one', assigned('up'), 'W,I,Right trigger');
+    await wants('up');
+    tapKey('KeyL');
+    await wait(100);
+    check('a key that is taken: says by which control', question()?.querySelector('p').textContent, 'L moves Horn already. Use it here instead?');
+    await answer('no');
+    check('leave it there', [question(), assigned('up')], ',W,I,Right trigger');
+    await wants('up');
+    tapKey('KeyL');
+    await wait(100);
+    await answer('yes');
+    check('use it here', assigned('up'), 'W,I,L,Right trigger');
+    await wants('up');
+    tapKey('KeyS');
+    await wait(100);
+    check('also from the other way of the same control', question()?.querySelector('p').textContent, 'S moves this control another way already. Use it here instead?');
+    await answer('no');
+    row('up').querySelector('[aria-label="Remove W"]').click();
+    await wait(100);
+    check('a key can be taken away', assigned('up'), 'I,L,Right trigger');
+    await choose('Horn');
+    check('it is gone from the other control', assigned('press'), '');
+    await wants('press');
+    await choose('Go');
+    tapKey('KeyP');
+    await choose('Horn');
+    check('choosing another control ends the wait for a key', assigned('press'), '');
+    $('save').click();
+    await wait(300);
+    await go('drive/Mine');
+    await connect();
+    key('keydown', 'KeyW');
+    await sends('the old key does nothing', [0, 0, 0, 0]);
+    key('keyup', 'KeyW');
+    key('keydown', 'KeyI');
+    await sends('the new one drives', [254, 0, 0, 0]);
+    key('keyup', 'KeyI');
+
+    // Names that two controls or two bricks share, and a slider that turns
+    await go('edit/Mine');
+    await choose('Horn');
+    const typeIn = async (id, text) => { $(id).value = text; $(id).dispatchEvent(new page.Event('change', { bubbles: true })); await wait(100); };
+    await typeAndSave('field-drives', 'Drive');
+    check('a port name of another control: asks', question()?.querySelector('p').textContent, 'Drive is moved by Go already. Link them? Then the one moved last counts.');
+    check('and Save waits for the answer', $('note').textContent, 'First answer the question about Drive.');
+    await answer('link');
+    check('link them: says so', [question(), saysHere('Linked with Go')], ',true');
+    await typeIn('field-drives', 'Crane');
+    check('says that no port has a name', saysHere('No port has this name yet'), true);
+    await choose('Go');
+    $('upright').click();
+    await wait(100);
+    check('a slider that lies down finds a place with room', cell('Go').style.gridArea.replaceAll('span ', ''), '1 / 7 / 2 / 6');
+    finger($('grid'), 'pointerdown', 0.99, -0.99);
+    await wait(100);
+    check('a press on the empty grid shows the profile', $('profileName')?.value, 'Mine');
+    const ids = () => JSON.parse(fake.storage.sbrickWeb).profiles[0].bricks.map(({ id }) => id);
+    $('brick-0D23FC19A1B2').click();
+    await wait(100);
+    check('a second brick with the same port names: asks', question()?.querySelector('p').textContent.startsWith('SBrick and another brick both have ports called Drive, Headlights, and Steering. Link them'), true);
+    $('save').click();
+    await wait(100);
+    check('Save waits for this answer, too', [!!question(), $('note').textContent], 'true,First answer the question about SBrick.');
+    await answer('no');
+    check('leave it out', $('brick-0D23FC19A1B2').checked, false);
+    $('brick-0D23FC19A1B2').click();
+    await wait(100);
+    await answer('link');
+    $('save').click();
+    await wait(300);
+    check('or link them', ids(), '0D23FC198763,0D23FC19A1B2');
+  },
+
+  async names() {
+    await open();
+    await go('settings');
+    await connect();
+    const input = () => page.document.querySelector('.rename input'), button = () => page.document.querySelector('.rename m3e-button');
+    const type = async name => { input().value = name; input().dispatchEvent(new page.Event('input', { bubbles: true })); await wait(100); };
+    check('nothing to rename yet', [input().value, button().disabled], 'SBrick,true');
+    await type('Káposzta kocsi');
+    check('15 bytes are too many', [button().disabled, saysHere('15 bytes, but the brick only keeps 14.')], 'true,true');
+    await type('   ');
+    check('and none is too few', button().disabled, true);
+    await type('Káposztakocsi');
+    check('14 bytes fit', button().disabled, false);
+    brick.packets = [];
+    button().click();
+    await wait(300);
+    check('writes the name into the brick', brick.called, 'Káposztakocsi');
+    check('reads it back and says so', page.document.querySelector('.renaming').textContent, 'The brick is now called Káposztakocsi.');
+    check('and goes on sending in between', brick.packets.length > 3, true);
+    check('the card has the new name', [page.document.querySelector('.brick h2').textContent, saysHere('Connected to Káposztakocsi.')], 'Káposztakocsi,true');
+    check('writes nothing into the brick but the timeout and the name', brick.writes.filter(command => ![0x0A, 0x0E, 0x0F, 0x2B].includes(command)), '13,42');
+
+    // Its power goes off, the page is closed, and another day it is back under its new name
+    brick.gatt.disconnect();
+    const { storage } = fake, renamed = brick;
+    await open({ storage });
+    near = [renamed];
+    await connect();
+    check('is found under its new name', [offered[0].name, bar().includes('Káposztakocsi 8.0 V')], 'Káposztakocsi,true');
+    key('keydown', 'KeyD');
+    await wait(200);
+    check('and recognised, with its ports still set', renamed.sent, '0,0,0,255');
+    key('keyup', 'KeyD');
+    renamed.gatt.disconnect();
+    await wait(100);
+    renamed.name = 'SBrick'; // as if the computer had not noticed the rename
+    await connect();
+    await go('settings');
+    check('goes by the name in the brick, not by the one the computer remembers', saysHere('Connected to Káposztakocsi.'), true);
+
+    renamed.refused = 0x2A;
+    await type('Other');
+    button().click();
+    await wait(300);
+    check('a brick that refuses the name: says so', page.document.querySelector('.renaming').textContent, 'The name could not be changed: Refused.');
+    check('and keeps the old one', page.document.querySelector('.brick h2').textContent, 'Káposztakocsi');
+    renamed.refused = undefined;
+    await type('Other');
+    button().click();
+    renamed.gatt.disconnect();
+    await wait(200);
+    await connect();
+    check('a rename that was cut off leaves the brick usable', saysHere(`Connected to ${renamed.called}.`), true);
+    check('and is not written later', renamed.called, 'Káposztakocsi');
+  },
+
+  async forget() {
+    await open();
+    await connect();
+    await go('settings');
+    const cards = () => [...page.document.querySelectorAll('.brick')];
+    const mine = () => cards().find(card => card.dataset.id === '0D23FC198763');
+    const press = async name => { mine().querySelector(name).click(); await wait(100); };
+    const ids = () => JSON.parse(fake.storage.sbrickWeb).bricks.map(({ id }) => id);
+    check('a connected brick cannot be forgotten', mine().querySelector('.forget'), null);
+    await press('.disconnect');
+    await press('.forget');
+    check('asks before it forgets', mine().querySelector('.question p').textContent, 'Forget SBrick? This deletes its port setup from this browser. The brick itself does not change.');
+    await press('.no');
+    check('Keep it: changes nothing', [mine().querySelector('.question'), ids()], ',0D23FC198763,0D23FC19A1B2');
+    await press('.forget');
+    await press('.yes');
+    check('Forget it: this brick is gone, and only this one', [cards().map(card => card.dataset.id), ids()], '0D23FC19A1B2,0D23FC19A1B2');
+    await go(NINE);
+    check('from the driving screen as well', saysHere('Disconnected.'), false);
+    await connect();
+    key('keydown', 'KeyW');
+    await sends('connected again, it is new: no port is set', [0, 0, 0, 0]);
+    key('keyup', 'KeyW');
+
+    await go('settings');
+    await press('.disconnect');
+    check('and nothing asks whether to forget it', question(), null);
+    await connect();
+
+    // Another tab forgets the brick while it is connected here
+    await pick(mine().querySelector('m3e-select'), 'Motor');
+    fake.storage.sbrickWeb = '{"bricks":[]}';
+    const input = mine().querySelector('fieldset input');
+    input.value = 'Drive';
+    input.dispatchEvent(new page.Event('change', { bubbles: true }));
+    await go(NINE);
+    key('keydown', 'KeyW');
+    await sends('if another tab forgets it, a change brings it back', [254, 0, 0, 0]);
+    key('keyup', 'KeyW');
+    await go('settings');
+    fake.storage.sbrickWeb = known();
+    mine().querySelector('m3e-switch').click();
+    await wait(100);
+    fake.storage.sbrickWeb = JSON.stringify({ bricks: [{ id: '0D23FC19A1B2' }] });
+    cards().find(card => card !== mine()).querySelector('m3e-switch').click(); // the other brick, so nothing brings this one back
+    await wait(100);
+    check('if nothing does, its card goes', mine(), undefined);
+    await go(NINE);
+    key('keydown', 'KeyW');
+    await sends('and it stands still', [0, 0, 0, 0]);
+    key('keyup', 'KeyW');
+    await go('settings');
+    let file;
+    page.HTMLAnchorElement.prototype.click = function () { file = fetch(this.href); };
+    $('saveLog').click();
+    check('the log still has its ports', (await (await file).text()).includes('forgot SBrick (8763). It had port A: motor "Drive"; port B: unused; port C: light "Headlights"; port D: servo "Steering", reversed'), true);
+  },
+
+  // What another window saves. The browser tells this one with an event.
+  async windows() {
+    const press = async (element, more = 100) => { element.click(); await wait(more); };
+    const saved = () => JSON.parse(fake.storage.sbrickWeb), names = () => saved().profiles.map(({ name }) => name);
+    const theOther = change => { const all = saved(); change(all); fake.storage.sbrickWeb = JSON.stringify(all); };
+    const tells = async () => { page.dispatchEvent(new page.StorageEvent('storage', { key: 'sbrickWeb' })); await wait(100); };
+    await open({}, 'profiles');
+    theOther(all => { all.profiles = [{ name: 'New profile' }]; });
+    await tells();
+    await press($('new'), 300);
+    check('a name that the other window has just taken is not free any more', names(), 'New profile,New profile 2');
+    theOther(({ profiles }) => { profiles[1].layouts.desktop.columns = 20; });
+    await tells();
+    check('its change is not one of this window, so there is nothing to save here', $('save').disabled, true);
+    await go('profiles');
+    await go('edit/New%20profile%202');
+    check('but the editor has it when it is opened again', $('columns').value, 20);
+    $('profileName').value = 'Mine';
+    $('profileName').dispatchEvent(new page.Event('change', { bubbles: true }));
+    theOther(({ profiles }) => { profiles.pop(); });
+    await tells();
+    await press($('discard'));
+    await press($('discarding').querySelector('.yes'));
+    check('the other window has deleted the profile: Discard shows the list', [!!$('new'), names()], 'true,New profile');
+
+    await go(NINE);
+    await connect();
+    key('keydown', 'KeyW');
+    await sends('drives with the ports as they are', [254, 0, 0, 0]);
+    theOther(({ bricks }) => { bricks[0].ports.A.reverse = true; });
+    await tells();
+    await sends('and with what the other window makes of them', [255, 0, 0, 0]);
+    key('keyup', 'KeyW');
+    await go('settings');
+    await press(page.document.querySelector('.brick .disconnect'));
+    await press(page.document.querySelector('.brick .forget'));
+    theOther(({ bricks }) => { bricks.shift(); }); // in the same instant, so this window does not know it yet
+    await answer('yes');
+    check('both windows forget the same brick: the other brick stays', saved().bricks.map(({ id }) => id), '0D23FC19A1B2');
+  },
+
+  async blocked() {
+    await open({ storage: null }); // a browser that is set to save nothing
+    await go('settings');
+    await connect();
+    check('a browser that saves nothing: says so', $('trouble')?.textContent.includes('This browser saves nothing'), true);
+    await pick(port('A').querySelector('m3e-select'), 'Motor');
+    typeName('A', 'Drive');
+    await go(NINE);
+    key('keydown', 'KeyW');
+    await sends('but drives with the ports set just now', [254, 0, 0, 0]);
+
+    let full = true;
+    const storage = new Proxy({ sbrickWeb: known() }, { set: (all, name, text) => { if (full) throw new Error('Full.'); all[name] = text; return true; } });
+    await open({ storage }, 'settings');
+    typeName('A', 'Winch');
+    typeName('D', 'Crane');
+    await wait(100);
+    check('a browser that has no room left: says so, and keeps every change while the page is open', [$('trouble')?.textContent, nameField('A').value, nameField('D').value], 'Your changes could not be saved: Full.,Winch,Crane');
+    full = false;
+    port('D').querySelector('m3e-switch').click();
+    await wait(100);
+    const { A, D } = JSON.parse(storage.sbrickWeb).bricks[0].ports;
+    check('once there is room, the next change saves them all', [$('trouble'), A.name, D.name, D.reverse], ',Winch,Crane,false');
+
+    const linux = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
+    for (const [why, more, expected] of [
+      ['the Linux flag is off', { userAgent: linux }, 'Bluetooth is switched off in Chrome on Linux.'],
+      ['wrong browser', { userAgent: 'Mozilla/5.0 (Macintosh) Version/19.0 Safari/605.1.15' }, 'This browser cannot use Bluetooth.'],
+      ['no HTTPS', { userAgent: linux, insecure: true }, 'Browsers only allow Bluetooth on https pages'],
+    ]) {
+      await open({ bluetooth: false, ...more });
+      check(`no Bluetooth, ${why}: says so and offers no Connect`, [status().startsWith(expected), $('connect').hasAttribute('disabled')], 'true,true');
+    }
+  },
+};
+
+for (const name of options.get('parts')?.split(',') ?? Object.keys(parts)) {
+  try {
+    await parts[name]();
+  } catch (error) {
+    check(`${name} runs to its end`, error.stack, 'no error');
+  }
+  check(`${name}: no error, and nothing the page's own policy had to block`, blocked, '');
+}
+document.title = failures ? `${failures} FAILED` : 'All passed';
+</script>
+</body>
+</html>
