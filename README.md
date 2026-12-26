@@ -2,6 +2,8 @@
 
 A web app for the [SBrick](https://sbrick.com/), the Bluetooth receiver for LEGO Power Functions. Set up your brick, build your own control screen, and drive with the mouse, the keyboard, a finger or a game controller.
 
+Open it in Chrome: **[istvnurbn.me/sbrick-web](https://istvnurbn.me/sbrick-web/)**. There is nothing to install.
+
 - **Settings:** say what is on each port, test it, and give the brick a name.
 - **Profiles:** drag buttons, sliders, joystick pads and sequences onto a grid, and assign keys or controller buttons by using them.
 - **Files:** export one profile or everything, and import it somewhere else.
