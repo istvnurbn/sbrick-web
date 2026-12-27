@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { extname, join, normalize } from 'node:path';
 
-const PARTS = ['files', 'refusing', 'sequences', 'using', 'steps', 'editor', 'tester', 'sliders', 'assigning', 'profiles', 'team', 'ports', 'pad', 'taps', 'log', 'bricks', 'keys', 'connection', 'controller', 'names', 'screens', 'forget', 'resetting', 'windows', 'blocked'];
+const PARTS = ['files', 'refusing', 'sequences', 'using', 'steps', 'editor', 'tester', 'sliders', 'assigning', 'profiles', 'team', 'ports', 'pad', 'taps', 'log', 'bricks', 'keys', 'connection', 'controller', 'names', 'screens', 'forget', 'resetting', 'unassigning', 'windows', 'blocked'];
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
 const FLATPAK = !process.env.CHROME && existsSync('/run/.toolboxenv');
 // A Flatpak keeps its /tmp in memory, in the small folder that the whole desktop session needs. So its profiles go on the disk.

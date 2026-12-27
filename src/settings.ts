@@ -62,10 +62,9 @@ function forgetBrick(id: string) {
   forget(id);
 }
 
-function resetBrick(brick: SavedBrick) {
-  resetting = '';
-  for (const port in brick.ports) waiting.delete(field(brick.id, port));
-  resetPorts(brick);
+function free(brick: SavedBrick, ports = Object.keys(brick.ports)) {
+  for (const port of ports) waiting.delete(field(brick.id, port));
+  resetPorts(brick, Object.fromEntries(ports.map(port => [port, brick.ports[port]])));
 }
 
 const letters = (ports: string[]) => `port${ports.length > 1 ? 's' : ''} ${ports.join(' and ')}`;
@@ -150,11 +149,13 @@ const portSetup = (brick: SavedBrick, port: string) => {
         : others.length ? `Moves together with ${letters(others)}` : '', !used)}
       ${waiting.has(id) ? html`
         <div class="question" role="alert">
-          <p>${others.length ? `${setup.name} is already the name of ${letters(others)}. Link them, so that they always move together?`
+          <p>${others.length ? `${setup.name} is already the name of ${letters(others)}. Link them, so that they always move together? Unassign sets ${letters(others)} to Not used.`
             : `Call this port ${setup.name}?`}</p>
           <m3e-button class="link" size="small" variant="filled" @click=${() => edit(brick.id, port, {}, true)}>
             ${others.length ? 'Link them' : 'Yes'}
           </m3e-button>
+          ${others.length ? html`<m3e-button class="unassign" size="small" variant="outlined"
+            @click=${() => { free(brick, others); edit(brick.id, port, {}, true); }}>Unassign ${letters(others)}</m3e-button>` : nothing}
           <m3e-button class="other" size="small" variant="text" @click=${() => {
             const { type, name } = brick.ports[port];
             edit(brick.id, port, { name: type === 'unused' ? '' : name });
@@ -205,7 +206,7 @@ const card = (known: SavedBrick) => {
         ${resetting === known.id ? html`
           <div class="question" role="alert">
             <p>Reset all ports of ${known.name}? They become Not used, without a name. When you drive, the app asks again which port is which.</p>
-            <m3e-button class="yes" size="small" variant="filled" @click=${() => resetBrick(known)}>Reset them</m3e-button>
+            <m3e-button class="yes" size="small" variant="filled" @click=${() => { resetting = ''; free(known); }}>Reset them</m3e-button>
             <m3e-button class="no" size="small" variant="text" @click=${() => { resetting = ''; }}>Keep them</m3e-button>
           </div>` : nothing}
         ${!brick?.link && forgetting === known.id ? html`

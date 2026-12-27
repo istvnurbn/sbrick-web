@@ -25,9 +25,11 @@ Not in Incognito: Chrome deletes your bricks and profiles when that window close
 ## Drive
 
 1. Under **Settings**, press Connect and choose your brick. Say what is on each port, and give it a name such as Drive or Headlights.
-2. Under **Profiles**, drive one of the two examples, or press New profile.
+2. Under **Profiles**, drive one of the three examples, or press New profile. There is one for a car, one for a tracked vehicle such as a tank, and one with every kind of control.
 
-Something is on the wrong port, or has the wrong type? You can change each port under Settings, or start again:
+A tracked vehicle needs one motor per track, on ports called Left track and Right track. If a track runs backwards, switch on Reverse for its port.
+
+Something is on the wrong port, or has the wrong type? You can change each port under Settings. If the name you want is taken, the app offers to link the two or to unassign the other one, and so does the editor. Or start again:
 
 - **Reset ports on a profile** frees the ports that its controls move. The next time you drive, the app asks again which port is which and what is on it. The controls and their keys stay.
 - **Reset ports on a brick**, under Settings, frees all ports of that brick.

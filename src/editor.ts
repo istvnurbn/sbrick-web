@@ -224,6 +224,15 @@ function setName(control: Control, field: Field, name: string, link = false) {
   else (control as Partial<Record<Field, string>>)[field] = name;
 }
 
+function unassign(control: Control, name: string, field?: Field) { // takes the port away from everything else
+  for (const other of others(name, control, field)) {
+    if (other.type === 'sequence') for (const { set } of other.steps) delete set[name];
+    else for (const key of Object.keys(fields(other)) as Field[]) {
+      if ((other !== control || key !== field) && nameIn(other, key) === name) (other as Partial<Record<Field, string>>)[key] = '';
+    }
+  }
+}
+
 function addPort(control: Sequence, name: string, link = false) { // to the step that is open, with the same power as the others there
   linking = undefined;
   if (!name) return;
@@ -270,11 +279,12 @@ const toggle = (id: string, label: string, on: boolean, change: (on: boolean) =>
     <m3e-switch id=${id} ?checked=${on} @change=${(event: Event) => change((event.currentTarget as HTMLInputElement).checked)}></m3e-switch>${label}
   </label>`;
 
-const aboutLink = (question: string, link: () => void, field = '') => html`
+const aboutLink = (question: string, control: Control, name: string, link: () => void, field?: Field) => html`
   <div class="question" role="alert">
     <p>${question}</p>
     <m3e-button class="link" size="small" variant="filled" @click=${link}>Link them</m3e-button>
-    <m3e-button class="other" size="small" variant="text" @click=${() => { linking = undefined; document.getElementById(field)?.focus(); }}>${field ? 'Use another name' : 'Leave it out'}</m3e-button>
+    <m3e-button class="unassign" size="small" variant="outlined" @click=${() => { unassign(control, name, field); link(); }}>Unassign it there</m3e-button>
+    <m3e-button class="other" size="small" variant="text" @click=${() => { linking = undefined; document.getElementById(`field-${field}`)?.focus(); }}>${field ? 'Use another name' : 'Leave it out'}</m3e-button>
   </div>`;
 
 const nameSetup = (control: Control, field: Field, label: string) => {
@@ -288,7 +298,7 @@ const nameSetup = (control: Control, field: Field, label: string) => {
       input => { input.value = tidy(input.value, options); setName(control, field, input.value); },
       !name ? 'Without a name, it moves nothing' : asked ? '' : same.length ? `Linked with ${and(same)}`
       : bricks.length && !portNames(bricks).includes(name) ? 'No port has this name yet' : '')}
-    ${asked ? aboutLink(`${name} is moved by ${and(same)} already. Link them? Then the one moved last counts.`, () => setName(control, field, name, true), id) : nothing}`;
+    ${asked ? aboutLink(`${name} is moved by ${and(same)} already. Link them? Then the one moved last counts.`, control, name, () => setName(control, field, name, true), field) : nothing}`;
 };
 
 const inputSetup = (control: Control, row: Row, label: string) => {
@@ -332,7 +342,7 @@ const stepSetup = (control: Sequence) => {
             }}></m3e-checkbox>${name}
           </label>
           ${name in set ? numberInput(`power-${i}`, 'Power in %', set[name], [least(name), 100], power => { set[name] = power; }) : nothing}
-          ${name === asked ? aboutLink(`${name} is moved by ${and([...new Set(others(name, control).map(called))])} already. Link them? Then moving one of them stops the sequence.`, () => addPort(control, name, true)) : nothing}
+          ${name === asked ? aboutLink(`${name} is moved by ${and([...new Set(others(name, control).map(called))])} already. Link them? Then moving one of them stops the sequence.`, control, name, () => addPort(control, name, true)) : nothing}
         </div>`)}
       ${powers.length > 1 ? numberInput('allPowers', 'Power for all of them in %', powers.every(power => power === powers[0]) ? powers[0] : undefined, LIMITS.power,
         power => { for (const name in set) set[name] = inReach(name, power); }) : nothing}

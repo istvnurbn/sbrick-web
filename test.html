@@ -108,7 +108,7 @@ const known = () => JSON.stringify({ format: 'sbrick-web', version: 1, bricks: [
   A: { type: 'motor', name: 'Drive' }, C: { type: 'light', name: 'Headlights' }, D: { type: 'servo', name: 'Steering', reverse: true },
 } })) });
 
-const NINE = 'drive/LEGO%20Technic%209398', DEMO = 'drive/Demo'; // the two examples
+const NINE = 'drive/LEGO%20Technic%209398', DEMO = 'drive/Demo'; // two of the examples
 let page, $, brick, near, fake, offered, blocked;
 async function open(more, screen = NINE) {
   document.querySelector('iframe')?.remove();
@@ -671,7 +671,7 @@ const parts = {
     await pick(port('B').querySelector('m3e-select'), 'Motor');
     typeName('B', 'Drive');
     await wait(100);
-    check('a name that is taken: asks', question().querySelector('p').textContent, 'Drive is already the name of port A. Link them, so that they always move together?');
+    check('a name that is taken: asks', question().querySelector('p').textContent, 'Drive is already the name of port A. Link them, so that they always move together? Unassign sets port A to Not used.');
     check('and saves nothing until there is an answer', setup('B'), '{"type":"motor","name":"","reverse":false}');
     question().querySelector('.other').click();
     await wait(100);
@@ -907,6 +907,25 @@ const parts = {
     key('keyup', 'KeyD');
     await sends('tracks: forward moves both', [254, 0, 254, 0]);
     key('keyup', 'KeyW');
+
+    await open({}, 'drive/Tracked%20vehicle');
+    await connect();
+    check('the example for tracks asks for the left one', question()?.querySelector('p').textContent, 'No port is called Left track yet. Which one is it?');
+    await pick($('which'), 'Port A: Drive');
+    await answer('yes');
+    check('then for the right one', question()?.querySelector('p').textContent, 'No port is called Right track yet. Which one is it?');
+    await pick($('which'), 'Port B: not used');
+    await pick($('what'), 'Motor');
+    await answer('yes');
+    check('and that is all', question(), null);
+    key('keydown', 'ArrowUp');
+    await sends('it drives forward', [254, 0, 254, 0]);
+    key('keyup', 'ArrowUp');
+    key('keydown', 'KeyA');
+    await sends('and turns left on the spot', [255, 0, 254, 0]);
+    key('keyup', 'KeyA');
+    tapKey('KeyL');
+    await sends('with its light on', [0, 254, 0, 0]);
   },
 
   // The sliders and buttons of the demo. Drive and Crawl have the same port name, and so have Light and Dimmer.
@@ -1564,7 +1583,7 @@ const parts = {
     const saved = () => JSON.parse(fake.storage.sbrickWeb).profiles;
     const press = async (element, more = 100) => { element.click(); await wait(more); };
     const typeIn = async (id, text) => { $(id).value = text; $(id).dispatchEvent(new page.Event('change', { bubbles: true })); await wait(100); };
-    check('the examples are there, and nothing else', [names().length, [...page.document.querySelectorAll('.profile')].map(card => card.dataset.name)], '0,LEGO Technic 9398,Demo');
+    check('the examples are there, and nothing else', [names().length, [...page.document.querySelectorAll('.profile')].map(card => card.dataset.name)], '0,LEGO Technic 9398,Tracked vehicle,Demo');
     check('an example can be driven or copied, not changed', [...page.document.querySelector('.profile').querySelectorAll('m3e-button')].map(button => button.textContent.trim()), 'Drive,Copy,Reset ports');
     await press(page.document.querySelector('.profile .copy'), 300);
     check('a copy opens in the editor, under its own name', [page.location.hash, $('profileName').value], '#/edit/LEGO%20Technic%209398%202,LEGO Technic 9398 2');
@@ -2061,6 +2080,45 @@ const parts = {
     page.HTMLAnchorElement.prototype.click = function () { log = fetch(this.href); };
     $('saveLog').click();
     check('the log still has the ports', (await (await log).text()).includes('reset the ports of SBrick (8763). They were port A: motor "Drive"; port B: motor ""; port C: light "Headlights"; port D: servo "Steering", reversed'), true);
+  },
+
+  // A name that is taken can be taken away from where it is, instead of linked
+  async unassigning() {
+    await open({}, 'settings');
+    const ports = () => Object.entries(JSON.parse(fake.storage.sbrickWeb).bricks[0].ports).map(([port, { type, name, reverse }]) => `${port} ${type} ${name}${reverse ? ' reversed' : ''}`.trim());
+    await pick(port('B').querySelector('m3e-select'), 'Motor');
+    typeName('B', 'Drive');
+    await wait(100);
+    check('a name on the wrong port: says which one can be unassigned', question().querySelector('.unassign').textContent.trim(), 'Unassign port A');
+    await answer('unassign');
+    check('unassign: the name moves here, and the other port is free', [question(), ports()], ',A unused,B motor Drive,C light Headlights,D servo Steering reversed');
+    check('the screen shows it', ['A', 'B'].map(letter => `${port(letter).querySelector('m3e-select').value} ${nameField(letter).value}`), 'unused ,motor Drive');
+
+    const controls = [{ type: 'joystick', label: 'Pad', w: 5, h: 5, upDown: 'Drive', leftRight: 'Steering' }, { type: 'button', label: 'Horn', x: 6 },
+      { type: 'button', label: 'Light', x: 12, drives: 'Headlights' }, { type: 'sequence', label: 'Blink', x: 9, steps: [{ set: { Drive: 50, Headlights: 50 } }, { set: { Drive: 20 } }] }];
+    await open({ storage: { sbrickWeb: JSON.stringify({ ...JSON.parse(known()), profiles: [{ name: 'Mine', layouts: { desktop: { controls } } }] }) } }, 'edit/Mine');
+    const choose = async label => { finger(cell(label), 'pointerdown'); finger(cell(label), 'pointerup'); await wait(100); };
+    const typeIn = async (id, text) => { $(id).value = text; $(id).dispatchEvent(new page.Event('change', { bubbles: true })); await wait(100); };
+    const saved = async () => {
+      $('save').click();
+      await wait(100);
+      const [pad, horn, light, blink] = JSON.parse(fake.storage.sbrickWeb).profiles[0].layouts.desktop.controls;
+      return JSON.stringify([pad.upDown, pad.leftRight, horn.drives, light.drives, blink.steps.map(({ set }) => set)]);
+    };
+    await choose('Horn');
+    await typeIn('field-drives', 'Drive');
+    check('a port of other controls: asks', question().querySelector('p').textContent, 'Drive is moved by Pad and Blink already. Link them? Then the one moved last counts.');
+    await answer('unassign');
+    check('unassign: only this control moves it, and nothing else changes', [question(), await saved()], ',["","Steering","Drive","Headlights",[{"Headlights":50},{}]]');
+    await choose('Pad');
+    await typeIn('field-upDown', 'Steering');
+    await answer('unassign');
+    check('also between the two ways of one pad', [$('field-upDown').value, $('field-leftRight').value, await saved()], 'Steering,,["Steering","","Drive","Headlights",[{"Headlights":50},{}]]');
+    await choose('Blink');
+    page.document.querySelector('.port[data-name="Drive"] m3e-checkbox').click();
+    await wait(100);
+    await answer('unassign');
+    check('and for a step of a sequence', [question(), await saved()], ',["Steering","","","Headlights",[{"Headlights":50,"Drive":50},{}]]');
   },
 
   // What another window saves. The browser tells this one with an event.

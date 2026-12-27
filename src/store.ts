@@ -73,7 +73,7 @@ export function setPort(id: string, port: string, next: Port) {
   record(`${describe(port, next)} (${id.slice(-4)})`);
 }
 
-export function resetPorts({ id, name, ports: all }: SavedBrick, ports = all) {
+export function resetPorts({ id, name }: SavedBrick, ports: Record<string, Port>) {
   record(`reset the ports of ${name} (${id.slice(-4)}). They were ${list(ports)}`); // so that they can still be rescued
   change(({ bricks }) => {
     const known = bricks.find(brick => brick.id === id); // another tab may have forgotten the brick, and then there is nothing to reset
@@ -92,7 +92,7 @@ const describe = (port: string, { type, name, reverse }: Port) =>
 
 // ---- Ports by name ----
 
-const SUGGESTIONS = ['Drive', 'Steering', 'Headlights', 'Winch'];
+const SUGGESTIONS = ['Drive', 'Steering', 'Left track', 'Right track', 'Headlights', 'Winch'];
 
 const namedPorts = (ids: string[]) => saved.bricks.filter(({ id }) => ids.includes(id)).flatMap(brick =>
   Object.values(brick.ports).filter(({ type, name }) => type !== 'unused' && name).map(port => ({ ...port, model: brick.model })));
