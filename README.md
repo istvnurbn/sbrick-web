@@ -27,6 +27,13 @@ Not in Incognito: Chrome deletes your bricks and profiles when that window close
 1. Under **Settings**, press Connect and choose your brick. Say what is on each port, and give it a name such as Drive or Headlights.
 2. Under **Profiles**, drive one of the two examples, or press New profile.
 
+Something is on the wrong port, or has the wrong type? You can change each port under Settings, or start again:
+
+- **Reset ports on a profile** frees the ports that its controls move. The next time you drive, the app asks again which port is which and what is on it. The controls and their keys stay.
+- **Reset ports on a brick**, under Settings, frees all ports of that brick.
+
+Both ask first. Ports belong to the brick, so a reset counts for every profile. An example has no brick of its own, so its reset covers all bricks that your browser knows.
+
 Space is always Stop. The model also stops when the window loses the focus, when the controller is unplugged, and when the page freezes: the brick's own timeout is set to 0.5 seconds. That timeout and the name are the only things the app saves in the brick.
 
 One brick can be connected to one window at a time.

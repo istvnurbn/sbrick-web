@@ -1565,7 +1565,7 @@ const parts = {
     const press = async (element, more = 100) => { element.click(); await wait(more); };
     const typeIn = async (id, text) => { $(id).value = text; $(id).dispatchEvent(new page.Event('change', { bubbles: true })); await wait(100); };
     check('the examples are there, and nothing else', [names().length, [...page.document.querySelectorAll('.profile')].map(card => card.dataset.name)], '0,LEGO Technic 9398,Demo');
-    check('an example can be driven or copied, not changed', [...page.document.querySelector('.profile').querySelectorAll('m3e-button')].map(button => button.textContent.trim()), 'Drive,Copy');
+    check('an example can be driven or copied, not changed', [...page.document.querySelector('.profile').querySelectorAll('m3e-button')].map(button => button.textContent.trim()), 'Drive,Copy,Reset ports');
     await press(page.document.querySelector('.profile .copy'), 300);
     check('a copy opens in the editor, under its own name', [page.location.hash, $('profileName').value], '#/edit/LEGO%20Technic%209398%202,LEGO Technic 9398 2');
     check('with everything on it', page.document.querySelectorAll('#grid .cell').length, 2);
@@ -1966,6 +1966,101 @@ const parts = {
     page.HTMLAnchorElement.prototype.click = function () { file = fetch(this.href); };
     $('saveLog').click();
     check('the log still has its ports', (await (await file).text()).includes('forgot SBrick (8763). It had port A: motor "Drive"; port B: unused; port C: light "Headlights"; port D: servo "Steering", reversed'), true);
+  },
+
+  // A wrong answer about a port can be taken back, for a whole brick or for what a profile moves
+  async resetting() {
+    await open();
+    await connect();
+    const bricksNow = () => JSON.parse(fake.storage.sbrickWeb).bricks;
+    const types = index => Object.entries(bricksNow()[index].ports).map(([port, { type, name = '', reverse = false }]) => `${port} ${type} ${name}${reverse ? ' reversed' : ''}`.trim());
+    const AS_BEFORE = 'A motor Drive,B unused,C light Headlights,D servo Steering reversed', EMPTY = 'A unused,B unused,C unused,D unused';
+    const card = name => page.document.querySelector(`.profile[data-name="${name}"]`);
+    const press = async element => { element.click(); await wait(100); };
+    const file = more => JSON.stringify({ format: 'sbrick-web', version: 1, ...more });
+    key('keydown', 'KeyW');
+    await sends('it drives before', [254, 0, 0, 0]);
+    key('keyup', 'KeyW');
+
+    await go('profiles');
+    await press(card('LEGO Technic 9398').querySelector('.reset'));
+    const WIRED = 'port A: motor "Drive"; port C: light "Headlights"; port D: servo "Steering", reversed';
+    check('an example has no brick of its own: it asks, and names the ports of all bricks', question().innerText.replace(/\s+/g, ' '), `Reset these ports? SBrick (8763): ${WIRED} SBrick (A1B2): ${WIRED} `
+      + 'They become Not used, for all profiles. When you drive, the app asks again which port is which. The controls and their keys stay. Reset them Keep them');
+    await answer('no');
+    check('Keep them: changes nothing', [question(), types(0)], `,${AS_BEFORE}`);
+    await press(card('LEGO Technic 9398').querySelector('.reset'));
+    await answer('yes');
+    check('Reset them: the ports are free', [question(), types(0), types(1)], `,${EMPTY},${EMPTY}`);
+    check('and there is nothing left to reset', card('LEGO Technic 9398').querySelector('.reset').disabled, true);
+
+    await go(NINE);
+    key('keydown', 'KeyW');
+    await sends('nothing moves any more', [0, 0, 0, 0]);
+    key('keyup', 'KeyW');
+    check('the driving screen asks again', question()?.querySelector('p').textContent, 'No port is called Drive yet. Which one is it?');
+    await pick($('which'), 'Port C: not used');
+    await pick($('what'), 'Light');
+    await answer('yes');
+    await go('profiles');
+    await press(card('LEGO Technic 9398').querySelector('.reset'));
+    await answer('yes');
+    await go(NINE);
+    await pick($('which'), 'Port A: not used');
+    check('after a wrong answer, also what is on the port', !!$('what'), true);
+    await pick($('what'), 'Motor');
+    await answer('yes');
+    key('keydown', 'KeyS');
+    await sends('and the right one drives', [255, 0, 0, 0]);
+    key('keyup', 'KeyS');
+
+    // Only what the profile moves
+    await open({ storage: { sbrickWeb: file({ bricks: JSON.parse(known()).bricks, profiles: [{ name: 'Mine', bricks: [{ id: '0D23FC19A1B2', model: 'sbrick', name: 'SBrick' }],
+      layouts: { desktop: { controls: [{ type: 'button', drives: 'Headlights' }, { type: 'sequence', x: 3, steps: [{ set: { Steering: 50 } }] }, { type: 'button', x: 6 }] } } }] }) } }, 'profiles');
+    const before = fake.storage.sbrickWeb;
+    await press(card('Mine').querySelector('.reset'));
+    await press(card('Mine').querySelector('.delete'));
+    check('only one question at a time', [card('Mine').querySelectorAll('.question').length, question().innerText.startsWith('Delete Mine?')], '1,true');
+    await answer('no');
+    await press(card('Mine').querySelector('.reset'));
+    await go('settings');
+    await go('profiles');
+    check('leaving the screen is no answer', [question(), fake.storage.sbrickWeb === before], ',true');
+    await press(card('Mine').querySelector('.reset'));
+    check('a profile with a brick names the ports of that one only', [...question().querySelectorAll('li')].map(line => line.textContent), 'SBrick (A1B2): port C: light "Headlights"; port D: servo "Steering", reversed');
+    await answer('yes');
+    check('a port that the profile does not move stays, and so does the other brick', [types(1), types(0)], `A motor Drive,B unused,C unused,D unused,${AS_BEFORE}`);
+    const { controls } = JSON.parse(fake.storage.sbrickWeb).profiles[0].layouts.desktop;
+    check('its controls stay as they are', [controls.length, controls[0].drives, Object.keys(controls[1].steps[0].set)], '3,Headlights,Steering');
+
+    // A whole brick, while it is connected
+    await open({}, 'settings');
+    await connect();
+    const mine = () => page.document.querySelector('.brick[data-id="0D23FC198763"]');
+    await pick(port('B').querySelector('m3e-select'), 'Motor');
+    typeName('B', 'Drive');
+    await wait(100);
+    await press(mine().querySelector('.reset'));
+    check('a brick asks as well', [...mine().querySelectorAll('.question p')].at(-1).textContent, 'Reset all ports of SBrick? They become Not used, without a name. When you drive, the app asks again which port is which.');
+    await press([...mine().querySelectorAll('.question .no')].at(-1));
+    check('and keeps them', [types(0)[0], types(0)[3]], 'A motor Drive,D servo Steering reversed');
+    await press(mine().querySelector('.reset'));
+    await press([...mine().querySelectorAll('.question .yes')].at(-1));
+    check('or resets all of them, with every open question', [question(), types(0), types(1)], `,${EMPTY},${AS_BEFORE}`);
+    check('the screen shows it', ['A', 'B', 'C', 'D'].map(letter => `${port(letter).querySelector('m3e-select').value} ${nameField(letter).value} ${port(letter).querySelector('m3e-switch').checked}`), 'unused  false,unused  false,unused  false,unused  false');
+    check('it stays connected, with nothing left to reset', [saysHere('Connected to SBrick.'), mine().querySelector('.reset').disabled], 'true,true');
+    await pick(port('D').querySelector('m3e-select'), 'Motor');
+    slide('D', 'pointerdown', 100);
+    await sends('and a port can be set again, without its old Reverse', [0, 0, 0, 254]);
+    slide('D', 'pointerup', 100);
+    await press(mine().querySelector('.disconnect'));
+    await press(mine().querySelector('.reset'));
+    await press(mine().querySelector('.forget'));
+    check('Forget takes the place of the question', [mine().querySelectorAll('.question').length, question().innerText.startsWith('Forget SBrick?')], '1,true');
+    let log;
+    page.HTMLAnchorElement.prototype.click = function () { log = fetch(this.href); };
+    $('saveLog').click();
+    check('the log still has the ports', (await (await log).text()).includes('reset the ports of SBrick (8763). They were port A: motor "Drive"; port B: motor ""; port C: light "Headlights"; port D: servo "Steering", reversed'), true);
   },
 
   // What another window saves. The browser tells this one with an event.

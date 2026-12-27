@@ -15,12 +15,13 @@ import { EXAMPLES } from './examples';
 import { exportAll, exportProfile, read } from './files';
 import { record } from './log';
 import { and, type BrickRef, inAddress, type Profile } from './profile';
-import { bringIn, clashes, type Content, deleteProfile, find, saved, sharedNames, trouble } from './store';
+import { bringIn, clashes, type Content, deleteProfile, find, list, portsOf, resetPorts, saved, sharedNames, trouble } from './store';
 
 let deleting = ''; // the name of the profile that the user is asked about
+let resetting = ''; // the same, about its ports
 let importing: { file: string; content: Content; instead: Map<string, string> } | undefined; // instead: which brick takes the place of one that is not known here, by ID
 let news = ''; // what has become of the last file
-export const enterProfiles = () => { importing = undefined; news = ''; };
+export const enterProfiles = () => { importing = undefined; news = resetting = ''; };
 
 const count = (things: unknown[], one: string) => `${things.length || 'No'} ${one}${things.length === 1 ? '' : 's'}`;
 const short = ({ id, name }: BrickRef) => `${find(id)?.name ?? name} (${id.slice(-4)})`;
@@ -91,12 +92,22 @@ const aboutFile = ({ file, content, instead }: NonNullable<typeof importing>) =>
     </div>`;
 };
 
-const card = (profile: Profile, own: boolean) => html`
+const card = (profile: Profile, own: boolean) => {
+  const used = portsOf(profile);
+  return html`
   <m3e-card class="profile" variant="outlined" data-name=${profile.name}>
     <h2 slot="header">${profile.name}</h2>
     <div slot="content">
       <p>${count(profile.layouts.desktop.controls, 'control')}${own ? ` · ${profile.bricks.map(({ id, name }) => find(id)?.name ?? name).join(', ') || 'no brick yet'}` : nothing}</p>
       ${own && unsaved(profile.name) ? html`<p>It has changes that are not saved yet. Drive and Export leave them out.</p>` : nothing}
+      ${resetting === profile.name && used.length ? html`
+        <div class="question" role="alert">
+          <p>Reset these ports?</p>
+          <ul>${used.map(({ brick, ports }) => html`<li>${short(brick)}: ${list(ports)}</li>`)}</ul>
+          <p>They become Not used, for all profiles. When you drive, the app asks again which port is which. The controls and their keys stay.</p>
+          <m3e-button class="yes" size="small" variant="filled" @click=${() => { resetting = ''; for (const { brick, ports } of used) resetPorts(brick, ports); }}>Reset them</m3e-button>
+          <m3e-button class="no" size="small" variant="text" @click=${() => { resetting = ''; }}>Keep them</m3e-button>
+        </div>` : nothing}
       ${deleting === profile.name ? html`
         <div class="question" role="alert">
           <p>Delete ${profile.name}? The port setup of your bricks stays.</p>
@@ -109,10 +120,13 @@ const card = (profile: Profile, own: boolean) => html`
       ${own ? html`<m3e-button class="edit" size="medium" variant="tonal" href="#/edit/${inAddress(profile)}">Edit</m3e-button>
         <m3e-button class="export" size="medium" variant="text" @click=${() => exportProfile(profile)}>Export</m3e-button>` : nothing}
       ${own ? nothing : html`<m3e-button class="copy" size="medium" variant="tonal" @click=${() => create(profile)}>Copy</m3e-button>`}
+      ${resetting === profile.name && used.length ? nothing : html`
+        <m3e-button class="reset" size="medium" variant="text" ?disabled=${!used.length} @click=${() => { resetting = profile.name; deleting = ''; }}>Reset ports</m3e-button>`}
       ${own && deleting !== profile.name ? html`
-        <m3e-button class="delete" size="medium" variant="text" @click=${() => { deleting = profile.name; }}>Delete</m3e-button>` : nothing}
+        <m3e-button class="delete" size="medium" variant="text" @click=${() => { deleting = profile.name; resetting = ''; }}>Delete</m3e-button>` : nothing}
     </div>
   </m3e-card>`;
+};
 
 export const profilesScreen = () => html`
   <h1>Profiles</h1>

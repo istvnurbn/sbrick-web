@@ -46,7 +46,7 @@ legend { padding: 0 .5rem; font-weight: 500; }
 output { width: 3.5rem; text-align: end; font-variant-numeric: tabular-nums; }
 
 main.edit { max-width: none; }
-.profile .row { margin: 0; }
+.row[slot=actions] { margin: 0; }
 .palettes { display: flex; flex-wrap: wrap; gap: .5rem; margin-inline-start: auto; }
 
 /* A profile's grid: the cells share the space there is, so it looks the same in every window */

@@ -19,18 +19,19 @@ import { EXAMPLES } from './examples';
 import { saveLog } from './log';
 import { models, type PortType } from './models';
 import { and, called } from './profile';
-import { find, forget, knownNames, type Port, type SavedBrick, saved, setControllerStop, setPort, tidy, trouble } from './store';
+import { find, forget, inUse, knownNames, type Port, resetPorts, type SavedBrick, saved, setControllerStop, setPort, tidy, trouble } from './store';
 
 // A change that gives a port the name of another port on the same brick. It waits until the user links them or takes another name.
 const waiting = new Map<string, Port>();
 const drafts = new Map<string, string>(); // brick names as they are being typed
 let forgetting = ''; // the ID of the brick that the user is asked about
+let resetting = ''; // the same, about its ports
 let choosing = false; // waits for the controller's new Stop button
 let wanted = ''; // that button, if a profile uses it already
 
 // Building one port takes about 50 ms, and a connected brick hangs up if the page is busy for too long. So only one is added at a time.
 let built = 0, turn = 0;
-export const enterSettings = () => { built = 0; choosing = false; wanted = ''; };
+export const enterSettings = () => { built = 0; choosing = false; wanted = resetting = ''; };
 
 const field = (id: string, port: string) => `name-${id}-${port}`;
 const shown = (brick: SavedBrick, port: string) => waiting.get(field(brick.id, port)) ?? brick.ports[port];
@@ -59,6 +60,12 @@ function forgetBrick(id: string) {
   drafts.delete(id);
   for (const port in find(id)!.ports) waiting.delete(field(id, port));
   forget(id);
+}
+
+function resetBrick(brick: SavedBrick) {
+  resetting = '';
+  for (const port in brick.ports) waiting.delete(field(brick.id, port));
+  resetPorts(brick);
 }
 
 const letters = (ports: string[]) => `port${ports.length > 1 ? 's' : ''} ${ports.join(' and ')}`;
@@ -195,6 +202,12 @@ const card = (known: SavedBrick) => {
         <p>Ports with the same name move together. The slider tests a port: it goes back when you let go.</p>
         ${drawing(known)}
         <div class="ports">${Object.keys(models[known.model].drawing.ports).map(port => turn++ < built ? portSetup(known, port) : nothing)}</div>
+        ${resetting === known.id ? html`
+          <div class="question" role="alert">
+            <p>Reset all ports of ${known.name}? They become Not used, without a name. When you drive, the app asks again which port is which.</p>
+            <m3e-button class="yes" size="small" variant="filled" @click=${() => resetBrick(known)}>Reset them</m3e-button>
+            <m3e-button class="no" size="small" variant="text" @click=${() => { resetting = ''; }}>Keep them</m3e-button>
+          </div>` : nothing}
         ${!brick?.link && forgetting === known.id ? html`
           <div class="question" role="alert">
             <p>Forget ${known.name}? This deletes its port setup from this browser. The brick itself does not change.</p>
@@ -202,10 +215,14 @@ const card = (known: SavedBrick) => {
             <m3e-button class="no" size="small" variant="text" @click=${() => { forgetting = ''; }}>Keep it</m3e-button>
           </div>` : nothing}
       </div>
-      ${brick?.link ? html`
-        <m3e-button class="disconnect" slot="actions" size="medium" @click=${() => brick.disconnect()}>Disconnect</m3e-button>`
-        : forgetting === known.id ? nothing : html`
-        <m3e-button class="forget" slot="actions" size="medium" @click=${() => { forgetting = known.id; }}>Forget this brick</m3e-button>`}
+      <div class="row" slot="actions">
+        ${brick?.link ? html`
+          <m3e-button class="disconnect" size="medium" @click=${() => brick.disconnect()}>Disconnect</m3e-button>`
+          : forgetting === known.id ? nothing : html`
+          <m3e-button class="forget" size="medium" @click=${() => { forgetting = known.id; resetting = ''; }}>Forget this brick</m3e-button>`}
+        ${resetting === known.id ? nothing : html`
+          <m3e-button class="reset" size="medium" ?disabled=${!inUse(known)} @click=${() => { resetting = known.id; forgetting = ''; }}>Reset ports</m3e-button>`}
+      </div>
     </m3e-card>`;
 };
 

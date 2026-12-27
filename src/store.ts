@@ -6,6 +6,7 @@ import { type BrickRef, completeProfile, inAddress, namesOf, type Profile } from
 
 export interface Port { type: PortType; name: string; reverse: boolean }
 export interface SavedBrick { id: string; model: ModelName; name: string; ports: Record<string, Port> }
+const UNUSED: Port = { type: 'unused', name: '', reverse: false };
 export const FORMAT = 'sbrick-web', VERSION = 1;
 interface Saved { format: string; version: number; controller: { stop: string }; bricks: SavedBrick[]; profiles: Profile[] }
 
@@ -27,7 +28,7 @@ function load(): Saved {
 type Incomplete = Partial<Omit<SavedBrick, 'ports'>> & { ports?: Record<string, Partial<Port>> };
 
 export function completeBrick({ id = '', model = 'sbrick', name = 'SBrick', ports = {} }: Incomplete): SavedBrick { // missing fields get the standard value
-  const port = (port: string) => [port, { type: 'unused', name: '', reverse: false, ...ports[port] }];
+  const port = (port: string) => [port, { ...UNUSED, ...ports[port] }];
   return { id, model, name, ports: Object.fromEntries(models[model].channels.toSorted().map(port)) };
 }
 
@@ -72,6 +73,14 @@ export function setPort(id: string, port: string, next: Port) {
   record(`${describe(port, next)} (${id.slice(-4)})`);
 }
 
+export function resetPorts({ id, name, ports: all }: SavedBrick, ports = all) {
+  record(`reset the ports of ${name} (${id.slice(-4)}). They were ${list(ports)}`); // so that they can still be rescued
+  change(({ bricks }) => {
+    const known = bricks.find(brick => brick.id === id); // another tab may have forgotten the brick, and then there is nothing to reset
+    if (known) for (const port in ports) known.ports[port] = { ...UNUSED };
+  });
+}
+
 export function setControllerStop(input: string) {
   change(saved => { saved.controller = { stop: input }; });
   record(`Stop on the controller is now: ${input}`);
@@ -89,6 +98,13 @@ const namedPorts = (ids: string[]) => saved.bricks.filter(({ id }) => ids.includ
   Object.values(brick.ports).filter(({ type, name }) => type !== 'unused' && name).map(port => ({ ...port, model: brick.model })));
 
 export const portNames = (team: { id: string }[]) => namedPorts(team.map(({ id }) => id)).map(({ name }) => name);
+// The ports that a profile moves, by brick. Without a brick of its own, it can get any of them.
+export const portsOf = ({ bricks, layouts }: Profile) => {
+  const names = namesOf(layouts.desktop.controls);
+  return saved.bricks.filter(({ id }) => !bricks.length || bricks.some(brick => brick.id === id))
+    .map(brick => ({ brick, ports: Object.fromEntries(Object.entries(brick.ports).filter(([, { type, name }]) => type !== 'unused' && names.includes(name))) }))
+    .filter(({ ports }) => Object.keys(ports).length);
+};
 export const sharedNames = (brick: { id: string }, team: BrickRef[]) => // these would move together
   [...new Set(portNames([brick]))].filter(name => portNames(team).includes(name));
 
@@ -108,7 +124,7 @@ export const tidy = (typed: string, known: string[]) => known.find(name => name.
 // ---- What comes in from a file ----
 
 const sameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
-const inUse = ({ ports }: SavedBrick) => Object.values(ports).some(({ type }) => type !== 'unused');
+export const inUse = ({ ports }: SavedBrick) => Object.values(ports).some(({ type }) => type !== 'unused');
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 export type Content = Pick<Saved, 'bricks' | 'profiles'> & Partial<Pick<Saved, 'controller'>>;
 
